@@ -65,6 +65,9 @@ class ClassificationPlan:
     ground_y_offset: float = 0.0
     shared_light_mats: set = field(default_factory=set)  # mat_ids used by both LIGHTS and non-light meshes
     red_light_mats: set = field(default_factory=set)     # mat_ids needing a red-glowing variant for rear BRAKE/TAIL/RAIN
+    display_bg_overrides: dict = field(default_factory=dict)  # lcd node_idx -> best background mat_id from coplanar stack
+    mirror_nodes: set = field(default_factory=set)            # node_idxs of dedicated mirror/rear-cam quads (e.g. MIRRORFT)
+    display_z_nudges: dict = field(default_factory=dict)      # node_idx -> extra +normal offset (m) to prevent Z-fighting
     warnings: list = field(default_factory=list)
 
     def summary(self) -> dict:
@@ -348,27 +351,35 @@ def _gauge_kind(names) -> str:
 
 
 _RPM_LED_NAME_RE = re.compile(
-    r"^(?:RPM_LED|LED_RPM|SHIFT_LED|REV_LED|LRPM|RPM_SERIE|RPM_SERIES|FT_RPM_BAR(?:_SHIFT)?|"
+    r"^(?:RPM_?LED|LED_?RPM|SHIFT_?LED|REV_?LED|LRPM|RPM_SERIE|RPM_SERIES|FT_RPM_BAR(?:_SHIFT)?|"
     r"LED_[LR]|LED[LR]|LED_TURBO|FUEL_LED|WATER_LED|RPM|LED|TAG)(?:_?\d+(?:\.\d+)?|\.\d+)?$",
     re.I,
 )
 _RPM_LED_PREFIX_RE = re.compile(
-    r"^(?:RPM_LED|LED_RPM|SHIFT_LED|REV_LED|LRPM|FT_RPM_BAR|LED_[LR]|led[lr]|FUEL_LED|WATER_LED|LED_TURBO)",
+    r"^(?:RPM_?LED|LED_?RPM|SHIFT_?LED|REV_?LED|LRPM|FT_RPM_BAR|LED_[LR]|led[lr]|FUEL_LED|WATER_LED|LED_TURBO)",
+    re.I,
+)
+_EXPLICIT_RPM_LED_RE = re.compile(
+    r"^(?:RPM_?LED|LED_?RPM|SHIFT_?LED|REV_?LED|LRPM|FT_RPM_BAR)",
     re.I,
 )
 _WARN_LED_NAME_RE = re.compile(
-    r"^(?:RPM_LED_LIMITER|LED_LIMIT\w*|PIT_LIMIT\w*|LIMITER_LED\w*|LED_SLIP\w*|LED_INDICATOR\w*|"
+    r"^(?:RPM_?LED_LIMITER|LED_LIMIT\w*|PIT_LIMIT\w*|LIMITER_LED\w*|LED_SLIP\w*|LED_INDICATOR\w*|"
     r"LED_TC\w*|LED_ABS\w*|LED_ON|LED_STD\w*|LED_LIGHT\w*|SHIFT_UP\w*|WARN_LED\w*|INT_LED_?\d+|"
     r"IND_DELTA|IND_FUEL|LED_REGULAGEM\w*)$",
     re.I,
 )
+_INVISIBLE_ANCHOR_MATS = {
+    "TRANSPARENTE", "TRANSPARENT", "INVISIBLE", "NULL", "EMPTY", "DUMMY", "NONE",
+}
 
 
 def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> str:
     """Classify a KN5 mesh node into `'LCD'`, `'RPM_LED'`, `'WARN_LED'`, or `''`.
 
-    Uses `ac_data['digital']` (when `digital_instruments.ini` is present) plus node / direct-parent /
-    material heuristics while rejecting exterior lights, ancestor false positives, overlays, and housings.
+    Uses `ac_data['digital']` (when `digital_instruments.ini` / `data.acd` is present) plus node /
+    direct-parent / material heuristics while rejecting exterior lights, flag/spotter boards,
+    invisible text-anchor quads, ancestor false positives, overlays, and housings.
     """
     if isinstance(node_or_idx, int):
         if node_or_idx < 0 or node_or_idx >= len(kn5.nodes):
@@ -390,6 +401,17 @@ def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> st
     par_up = par.name.upper() if (par is not None and par.num_tris == 0 and len(par.children) <= 3) else ""
     local_joined = f"{node_up} {par_up} {mat_up}".strip()
 
+    # Reject invisible AC digital_instruments text-anchor quads (e.g. Ginetta `GEAR`, `RPM` with `TRANSPARENTE`),
+    # interior rear-view camera screens (`MIRRORFT`, `CMIRROR`), and FIA flag / spotter / number panels (`DISPLAY_FLAGS`)
+    if mat_up in _INVISIBLE_ANCHOR_MATS:
+        return ""
+    if node_up.startswith(("MIRROR", "CMIRROR", "LMIRROR", "RMIRROR", "REARCAM", "REAR_CAM")):
+        return ""
+    if any(f in node_up or f in mat_up or f in par_up for f in (
+        "DISPLAY_FLAG", "INT_FLAG", "_FLAGS", "FLAG_PANEL", "LUMIRANK", "SPOTTER", "RACE_NUM", "LED_NUM",
+    )):
+        return ""
+
     # Reject exterior lamp/body parts & mirrors/glass/non-display structural materials immediately
     if any(b in node_up or b in mat_up for b in (
         "EXT_", "HEADLIGHT", "TAILLIGHT", "REAR_LIGHT", "FRONT_LIGHT", "BRAKE_LIGHT", "REVERSE_LIGHT",
@@ -397,12 +419,17 @@ def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> st
         "CARBON", "ALCANTARA", "LEATHER", "SUEDE", "BELT", "SEAT", "CAGE", "DOOR", "FLOOR", "ROOF",
         "OVERLAY", "FUNDODATELA", "FUNDOTELA",
     )):
-        if not any(ok in node_up for ok in ("RPM_LED", "SHIFT_LED", "LED_SLIP", "LED_LIMIT", "LRPM")):
+        if not any(ok in node_up for ok in ("RPM_LED", "RPMLED", "SHIFT_LED", "SHIFTLED", "LED_SLIP", "LED_LIMIT", "LRPM")):
             return ""
-    if "GLASS" in mat_up or "MIRROR" in mat_up or "OVERLAY" in mat_up or sh_lw in ("kswindscreen", "ksperpixelat") and "LCD" not in mat_up and "DISPLAY" not in mat_up:
-        if not any(ok in node_up for ok in ("RPM_LED", "TELA", "FT_RPM_BAR", "LRPM")):
+    has_explicit_lcd_tex = any(k in tx_d or k in tx_e for k in ("FT700", "SWDIPLAY", "SWDISPLAY", "MOTEC", "LCD"))
+    if ("GLASS" in mat_up or "MIRROR" in mat_up or "OVERLAY" in mat_up or (
+        sh_lw in ("kswindscreen", "ksperpixelat") and "LCD" not in mat_up and "DISPLAY" not in mat_up and not has_explicit_lcd_tex
+    )):
+        if not any(ok in node_up for ok in ("RPM_LED", "RPMLED", "TELA", "SWDISPLAY", "FT_RPM_BAR", "LRPM")):
             # Allow `tela` (`Material #51`, ksPerPixelAT) ONLY if explicitly display-named quad without overlay
-            if "OVERLAY" in node_up or "OVERLAY" in mat_up or "OVERLAY" in tx_d or not (node_up in ("TELA", "DISPLAY", "DASH", "LCD") and node.num_tris <= 8):
+            if "OVERLAY" in node_up or "OVERLAY" in mat_up or "OVERLAY" in tx_d or not (
+                node_up in ("TELA", "SWDISPLAY", "DISPLAY", "DASH", "LCD") and node.num_tris <= 8
+            ):
                 return ""
 
     # World-space extent guard
@@ -428,7 +455,8 @@ def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> st
     if name_l in warn_names or par_l in warn_names:
         return "WARN_LED"
     if name_l in rpm_led_names or par_l in rpm_led_names or name_l in rpm_serie_names or par_l in rpm_serie_names:
-        return "RPM_LED"
+        if node.num_tris <= 220 and max_ext < 0.30:
+            return "RPM_LED"
     if name_l in graph_pars or par_l in graph_pars:
         return "RPM_LED"
 
@@ -440,29 +468,38 @@ def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> st
         if max_ext < 0.08:
             return "WARN_LED"
 
-    # 3. Progressive RPM Shift LEDs / Bars
+    # 3. Progressive RPM Shift LEDs / Bars (allow up to 192 tris for molded 3D LED domes like Ginetta RPMLED_0..4)
     if _WARN_LED_NAME_RE.match(node.name):
         # Ignore big wheel-rotary button clusters (`LED_REGULAGEM_*`, `LED_VOLANTE_*`)
         if "REGULAGEM" in node_up or "VOLANTE" in node_up:
             return ""
         if max_ext < 0.08:
             return "WARN_LED"
-    if (_RPM_LED_NAME_RE.match(node.name) or _RPM_LED_PREFIX_RE.match(node.name)) and node.num_tris <= 64 and max_ext < 0.28:
+    tri_cap = 192 if _EXPLICIT_RPM_LED_RE.match(node.name) else 64
+    if (_RPM_LED_NAME_RE.match(node.name) or _RPM_LED_PREFIX_RE.match(node.name)) and node.num_tris <= tri_cap and max_ext < 0.28:
         # Exclude lone generic `TAG` or huge meshes unless clearly small LED/RPM strip
         if node_up not in ("TAG", "RPM") or "LED" in local_joined or "EMISSIVE" in sh_lw or max_ext < 0.04:
-            if not any(b in node_up for b in ("BUMPER", "SPOILER", "LIGHT_")):
+            if not any(b in node_up for b in ("BUMPER", "SPOILER", "LIGHT_", "SWLEDS", "RPMLEDS")):
                 return "RPM_LED"
-    if node_up in ("RPM_LED", "SHIFT_LED", "REV_LED") or re.match(r"^RPM_LED_\d+", node_up):
+    if node_up in ("RPM_LED", "RPMLED", "SHIFT_LED", "REV_LED") or re.match(r"^RPM_?LED_\d+", node_up):
         return "RPM_LED"
 
     # 4. Digital LCD Screen mesh (NOT housing/bezel!)
+    in_disp_pars = (name_l in disp_pars or par_l in disp_pars) and max_ext >= 0.035
     lcd_name_hit = (
-        any(k in node_up for k in ("GEO_DISPLAY", "DISPLAY_DATA", "DASH_DISPLAY", "DASH_LCD", "LCD_SCREEN", "STEER_DISPLAY", "MOTEC"))
-        or node_up in ("DISPLAY", "DASH", "SCREEN", "LCD", "TELA", "G_LCD")
-        or node_up.startswith(("TELAFT", "LCD_", "DISPLAY_"))
-        or (name_l in disp_pars or par_l in disp_pars)
+        any(k in node_up for k in (
+            "GEO_DISPLAY", "DISPLAY_DATA", "DASH_DISPLAY", "DASH_LCD", "LCD_SCREEN",
+            "STEER_DISPLAY", "STEER_LCD", "SWDISPLAY", "SW_DISPLAY", "WHEEL_DISPLAY", "MOTEC",
+        ))
+        or node_up in ("DISPLAY", "DASH", "SCREEN", "LCD", "TELA", "G_LCD", "RACELOGIC")
+        or node_up.startswith(("TELAFT", "LCD_", "DISPLAY_", "SWDISPLAY"))
+        or (node_up == "DEDOSTELA" and has_explicit_lcd_tex)
+        or in_disp_pars
     )
-    lcd_mat_hit = any(k in mat_up for k in ("MOTEC", "LCD_SCREEN", "DASH_DISPLAY", "DISPLAY_DATA", "BDL_FT700", "INT_LCD"))
+    lcd_mat_hit = (
+        any(k in mat_up for k in ("MOTEC", "LCD_SCREEN", "DASH_DISPLAY", "DISPLAY_DATA", "BDL_FT700", "INT_LCD"))
+        or ("DISPLAY_RACELOGIC" in mat_up and (node_up.startswith("SWDISPLAY") or in_disp_pars or node_up == "RACELOGIC"))
+    )
     if (lcd_name_hit or lcd_mat_hit) and not node_up.startswith(("ARROW_", "NEEDLE_")):
         # Reject structural 3D housing/bezel/mount meshes (e.g. `telaft.001` 371 tris `ksPerPixelReflection` `1.dds`)
         if any(b in node_up or b in mat_up for b in ("HOUSING", "BEZEL", "FRAME", "CASE", "BODY", "MOUNT", "PLASTIC", "RUBBER", "KNOB", "BUTTON", "SWITCH")):
@@ -470,10 +507,11 @@ def classify_display_node(kn5: Kn5File, node_or_idx, ac_data: dict = None) -> st
         has_lcd_mat = (
             "emissive" in sh_lw
             or bool(tx_e)
+            or has_explicit_lcd_tex
             or any(k in mat_up + tx_d for k in ("LCD", "MOTEC", "FT700", "DISPLAY", "DASH"))
         )
         # Bezel heuristic: high-poly (>32 tris) non-emissive mesh with non-LCD name (`telaft.001` vs `telaft.002`)
-        if node.num_tris > 32 and not ("emissive" in sh_lw or bool(tx_e) or any(k in mat_up + tx_d for k in ("LCD", "MOTEC", "FT700", "DISPLAY"))):
+        if node.num_tris > 32 and not ("emissive" in sh_lw or bool(tx_e) or has_explicit_lcd_tex or any(k in mat_up + tx_d for k in ("LCD", "MOTEC", "FT700", "DISPLAY"))):
             return ""
         # Non-tiny flat/curved screen check: reject >1.0m panels or >400 tris meshes (cockpit dashboards!)
         if max_ext < 0.65 and (node.num_tris <= 128 or (node_up in ("DISPLAY", "DASH", "LCD", "G_LCD") and has_lcd_mat)):
@@ -713,15 +751,20 @@ def classify_kn5(kn5: Kn5File, ac_data: dict = None, overrides: dict = None, gro
             )
             # Analog needles ALWAYS take priority over display heuristics (`INT_DISPLAY_SelfIllum`!)
             _disp_kind = "" if arrow_anc is not None else classify_display_node(kn5, node, ac_data=ac_data)
+            # Never pull low-poly exterior LODA cockpit nodes (`COCKPIT_LR` / `STEER_LR`) into `DISPLAY_CPIT` when HR exists
+            is_lr_only = has_cpit_hr and (in_cpit_lr or in_steer_lr) and not (in_cpit_hr or in_steer_hr)
             # Steering-wheel-mounted displays/LEDs stay inside STEERINGWHEEL_CPIT so they rotate with the wheel
-            is_display_mesh = bool(_disp_kind) and (_steer_anc is None)
+            is_display_mesh = bool(_disp_kind) and (_steer_anc is None) and (not is_lr_only)
             in_int_fallback = (not has_cpit_hr) and (
                 mat.name.upper().startswith("INT_")
                 or any(k in node.name.upper() for k in ("COCKPIT", "CINTURE", "BANCO"))
                 or any(any(pat in a for pat in ("BDL_FT_700", "CINTURE", "PDAIS")) for a in anc_upper)
                 or mat.name.lower() in ("rollcage",)
             )
-            if is_display_mesh:
+            if (in_cpit_hr or in_steer_hr or in_cpit_lr or in_steer_lr or in_int_fallback) and mat.name.upper() in _INVISIBLE_ANCHOR_MATS:
+                # Invisible AC `digital_instruments.ini` text-anchor quads (`TRANSPARENTE`, e.g. Ginetta `GEAR`..`PRR`)
+                role = "SKIP"
+            elif is_display_mesh:
                 role = "DISPLAY_CPIT"
             elif in_steer_hr:
                 role = "STEERINGWHEEL_CPIT"
@@ -788,6 +831,118 @@ def classify_kn5(kn5: Kn5File, ac_data: dict = None, overrides: dict = None, gro
         if role != "SKIP":
             v = mat_role_votes.setdefault(node.mat_id, {})
             v[ams2_sh] = v.get(ams2_sh, 0) + node.num_tris
+
+    # 2b. Resolve coplanar overlapping screen stacks (e.g. Stock Car `dedostela` + `tela` + `fundotela`)
+    # and dedicated interior rear-view camera screens (`MIRRORFT`, `CMIRROR`) so nothing occludes or Z-fights LCDs.
+    display_bg_overrides = {}
+    mirror_nodes = set()
+    display_z_nudges = {}
+
+    def _mat_bg_score(mid: int, is_lcd_cls: bool) -> int:
+        if not (0 <= mid < len(kn5.materials)):
+            return -100
+        km = kn5.materials[mid]
+        tx = ((km.tex("txDiffuse") or "") + " " + (km.tex("txEmissive") or "")).lower()
+        mn = km.name.lower()
+        sc = 10 if is_lcd_cls else 0
+        if any(k in tx for k in ("ft700", "volante", "swdiplay", "swdisplay", "motec", "racelogic", "display", "lcd")):
+            if "off" not in tx:
+                sc += 60
+        if any(k in tx for k in ("offft", "_off", "display_off", "black", "1.dds")) or tx.strip().startswith("off"):
+            sc -= 35
+        if any(k in mn for k in ("fundodatela", "fundotela")):
+            sc -= 20
+        return sc
+
+    def _aabb_world(a_item: MeshAssignment):
+        nd = kn5.nodes[a_item.node_idx]
+        pts = kn5.world_positions(nd)
+        if len(pts) == 0:
+            return np.zeros(3), np.zeros(3)
+        return pts.min(axis=0), pts.max(axis=0)
+
+    def _reassign_role(a_item: MeshAssignment, new_role: str):
+        old_r = a_item.role
+        if old_r == new_role:
+            return
+        if old_r in by_role and a_item in by_role[old_r]:
+            by_role[old_r].remove(a_item)
+        a_item.role = new_role
+        by_role.setdefault(new_role, []).append(a_item)
+
+    for grp_roles in (("STEERINGWHEEL_CPIT",), ("DISPLAY_CPIT", "INTERIOR_CPIT")):
+        cands = [
+            a for r in grp_roles for a in list(by_role.get(r, []))
+            if a.tris <= 16 and not a.node_name.upper().startswith(("MIRROR", "CMIRROR", "LMIRROR", "RMIRROR"))
+        ]
+        lcd_cands = [a for a in cands if classify_display_node(kn5, a.node_idx, ac_data=ac_data) == "LCD"]
+        used_idxs = set()
+        aabbs = {a.node_idx: _aabb_world(a) for a in cands}
+        for a_lcd in lcd_cands:
+            if a_lcd.node_idx in used_idxs:
+                continue
+            lo1, hi1 = aabbs[a_lcd.node_idx]
+            w1, h1 = max(float(hi1[0] - lo1[0]), 1e-5), max(float(hi1[1] - lo1[1]), 1e-5)
+            area1 = w1 * h1
+            cz1 = 0.5 * float(lo1[2] + hi1[2])
+            cluster = [a_lcd]
+            for a_other in cands:
+                if a_other.node_idx == a_lcd.node_idx or a_other.node_idx in used_idxs:
+                    continue
+                dk_o = classify_display_node(kn5, a_other.node_idx, ac_data=ac_data)
+                if dk_o in ("RPM_LED", "WARN_LED"):
+                    continue
+                lo2, hi2 = aabbs[a_other.node_idx]
+                cz2 = 0.5 * float(lo2[2] + hi2[2])
+                if abs(cz2 - cz1) > 0.008:
+                    continue
+                ix = max(0.0, min(float(hi1[0]), float(hi2[0])) - max(float(lo1[0]), float(lo2[0])))
+                iy = max(0.0, min(float(hi1[1]), float(hi2[1])) - max(float(lo1[1]), float(lo2[1])))
+                inter = ix * iy
+                area2 = max(float(hi2[0] - lo2[0]), 1e-5) * max(float(hi2[1] - lo2[1]), 1e-5)
+                if inter / max(area1, area2) >= 0.80:
+                    cluster.append(a_other)
+            if len(cluster) > 1:
+                best_bg = max(
+                    cluster,
+                    key=lambda x: _mat_bg_score(x.mat_id, classify_display_node(kn5, x.node_idx, ac_data=ac_data) == "LCD"),
+                )
+                lcd_members = [x for x in cluster if classify_display_node(kn5, x.node_idx, ac_data=ac_data) == "LCD"]
+                keep = sorted(
+                    lcd_members or cluster,
+                    key=lambda x: (
+                        0 if x.node_name.upper() in ("TELA", "SWDISPLAY", "DISPLAY", "LCD", "TELAFT.002") else 1,
+                        0.5 * float(aabbs[x.node_idx][0][2] + aabbs[x.node_idx][1][2]),
+                    ),
+                )[0]
+                display_bg_overrides[keep.node_idx] = best_bg.mat_id
+                min_cz = min(0.5 * float(aabbs[x.node_idx][0][2] + aabbs[x.node_idx][1][2]) for x in cluster)
+                keep_cz = 0.5 * float(aabbs[keep.node_idx][0][2] + aabbs[keep.node_idx][1][2])
+                if keep_cz > min_cz - 1e-4:
+                    display_z_nudges[keep.node_idx] = float(keep_cz - min_cz) + 0.0004
+                for x in cluster:
+                    used_idxs.add(x.node_idx)
+                    if x.node_idx != keep.node_idx:
+                        _reassign_role(x, "SKIP")
+
+    # Detect dedicated interior/exterior mirror & rear-camera quads (`MIRRORFT`, `CMIRROR`)
+    dash_lcd_boxes = [_aabb_world(a) for a in by_role.get("DISPLAY_CPIT", []) if classify_display_node(kn5, a.node_idx, ac_data=ac_data) == "LCD"]
+    for a in assignments:
+        if a.role == "SKIP":
+            continue
+        nu = a.node_name.upper()
+        if a.tris <= 96 and nu.startswith(("MIRROR", "CMIRROR", "LMIRROR", "RMIRROR", "REARCAM", "REAR_CAM")):
+            mirror_nodes.add(a.node_idx)
+            a.ams2_shader = "mirror"
+            if a.role in ("INTERIOR_CPIT", "INTERIOR_LODA") and dash_lcd_boxes:
+                mlo, mhi = _aabb_world(a)
+                mcz = 0.5 * float(mlo[2] + mhi[2])
+                for dlo, dhi in dash_lcd_boxes:
+                    dcz = 0.5 * float(dlo[2] + dhi[2])
+                    ix = max(0.0, min(float(mhi[0]), float(dhi[0])) - max(float(mlo[0]), float(dlo[0])))
+                    iy = max(0.0, min(float(mhi[1]), float(dhi[1])) - max(float(mlo[1]), float(dlo[1])))
+                    if ix * iy > 1e-4 and abs(mcz - dcz) < 0.025:
+                        display_z_nudges[a.node_idx] = max(display_z_nudges.get(a.node_idx, 0.0), 0.0018)
 
     # Pick winning AMS 2 shader per material id (prefer specialized shaders like mirror/lights/glass/wheels/bodywork2)
     priority = {
@@ -909,5 +1064,8 @@ def classify_kn5(kn5: Kn5File, ac_data: dict = None, overrides: dict = None, gro
         ground_y_offset=kn5.y_offset_applied,
         shared_light_mats=shared_light_mats,
         red_light_mats=red_light_mats,
+        display_bg_overrides=display_bg_overrides,
+        mirror_nodes=mirror_nodes,
+        display_z_nudges=display_z_nudges,
         warnings=warnings,
     )

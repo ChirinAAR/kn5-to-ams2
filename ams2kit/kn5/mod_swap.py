@@ -29,7 +29,7 @@ import numpy as np
 
 from .. import buildphys, cockpit as cockpit_mod, crd as crd_mod, donor as donor_mod, game, materials as mats_mod, paks, physics as phys_mod, tyres as tyres_mod
 from ..mesh import blend_bridge as BB, meb_read as R, meb_write as W
-from . import ac_data as ac_mod, kn5_build as KB, kn5_classify, kn5_geometry as G, kn5_materials, kn5_read, kn5_vhf
+from . import ac_data as ac_mod, kn5_build as KB, kn5_classify, kn5_geometry as G, kn5_hud, kn5_materials, kn5_read, kn5_vhf
 
 CORNER_TO_AMS = {"FL": "lf", "FR": "rf", "RL": "lr", "RR": "rr"}
 _TIRE_RE = re.compile(r"(TIRE|TYRE)[A-Z0-9_]*?_(LF|RF|LR|RR|FL|FR|RL)(_|$)", re.I)
@@ -641,8 +641,20 @@ def _extract_base_display_layout(src_root: Path, cpit_vhf_rel: str | None) -> di
     return None
 
 
-def _ensure_display_and_telemetry(kn5, src_root: Path, source_kind: str, car_info: dict, plan, acd: dict, base_layout: dict | None, log=print) -> dict | None:
-    """Scan vanilla cockpit pak MEBs if needed and resolve fallback digital display + telemetry data."""
+def _ensure_display_and_telemetry(
+    kn5,
+    src_root: Path,
+    source_kind: str,
+    car_info: dict,
+    plan,
+    acd: dict,
+    base_layout: dict | None,
+    *,
+    custom_hud_name: str | None = None,
+    skin_dir=None,
+    log=print,
+) -> dict | None:
+    """Build custom AC HUD `.bgui`/`.dds` or resolve donor/Universal MFD display + telemetry data."""
     layout = dict(base_layout) if base_layout else None
 
     # If vanilla donor keeps its LCD inside steeringwheel_cpit / interior2_cpit (Alpine GT4, Cupra TCR, Alfa 155),
@@ -673,6 +685,30 @@ def _ensure_display_and_telemetry(kn5, src_root: Path, source_kind: str, car_inf
         kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd)
         for a in plan.by_role.get("STEERINGWHEEL_CPIT", [])
     )
+
+    if has_kn5_disp and custom_hud_name != "":
+        hud_name = custom_hud_name
+        if hud_name is None:
+            cf = re.sub(r"[^a-z0-9_]+", "_", (car_info.get("car_folder") or car_info.get("name") or "kn5").lower()).strip("_") or "kn5"
+            hud_name = f"display_{cf}"
+        try:
+            car_k = (car_info.get("car_folder") or car_info.get("name") or "").lower()
+            hud = kn5_hud.build_custom_ac_hud(
+                kn5, plan, hud_name, ac_data=acd, car_key=car_k, skin_dir=skin_dir,
+            )
+            if hud:
+                layout = dict(hud)
+                layout["custom_display_name"] = hud["display_name"]
+                layout["ac_data"] = acd
+                log(
+                    f"HUD AC personalizado ({hud['display_name']}): "
+                    f"{hud.get('panel_count', 1)} pantalla(s), "
+                    f"{hud.get('widget_count', 0)} widgets, "
+                    f"{len(hud.get('rpm_leds') or [])} LEDs RPM"
+                )
+                return layout
+        except Exception as e:
+            log(f"aviso: no se pudo generar HUD AC personalizado ({e}); usando MFD donante")
 
     if has_kn5_disp and layout is None:
         # Analog donor (e.g. ruf_ctr_yellowbird) or missing layout: use Porsche 992 GT3R MFD layout
@@ -712,6 +748,37 @@ def _ensure_display_and_telemetry(kn5, src_root: Path, source_kind: str, car_inf
     return layout
 
 
+def _write_custom_hud_files(
+    root_dir: Path,
+    base_display_layout: dict | None,
+    *,
+    backup_cb=None,
+    created_files: list | None = None,
+    log=print,
+) -> list[str]:
+    """Write generated `GUI/display_<car>.bgui` and `.dds` into a mod or AMS 2 root."""
+    if not base_display_layout or not base_display_layout.get("custom_display_name"):
+        return []
+    written = []
+    for key in ("bgui", "dds"):
+        rel = base_display_layout.get(f"{key}_rel")
+        raw = base_display_layout.get(f"{key}_bytes")
+        if not rel or not raw:
+            continue
+        dst = root_dir / rel.replace("\\", "/")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.is_file():
+            if backup_cb:
+                backup_cb(dst)
+        elif created_files is not None:
+            created_files.append(dst)
+        dst.write_bytes(raw)
+        written.append(rel)
+    if written:
+        log(f"HUD AC escrito en GUI/: {', '.join(Path(w).name for w in written)}")
+    return written
+
+
 def _apply_cockpit_bin_upgrades(
     cbin_p: Path,
     plan,
@@ -723,7 +790,7 @@ def _apply_cockpit_bin_upgrades(
     created_files: list | None = None,
     log=print,
 ) -> bool:
-    """Update `cockpit.bin` eye position, calibrate `eGauge_*` needle sweeps, and attach fallback MFD display."""
+    """Update `cockpit.bin` eye position, calibrate `eGauge_*` needle sweeps, and attach custom AC HUD or fallback MFD."""
     if not cbin_p or not cbin_p.is_file():
         return False
     eye_updated = False
@@ -746,21 +813,30 @@ def _apply_cockpit_bin_upgrades(
                 changed = True
                 log(f"agujas analógicas calibradas ({cbin_p.name}): {', '.join(cal)}")
 
-        if base_display_layout and base_display_layout.get("fallback_display_name"):
+        if base_display_layout:
+            custom_name = (base_display_layout.get("custom_display_name") or "").strip()
+            fallback_name = (base_display_layout.get("fallback_display_name") or "").strip()
             cur_disp = (cb.get_string(cockpit_mod.F_DISPLAY) or "").strip()
-            if not cur_disp or cur_disp.lower() == "display_dummy_xxxx":
-                cb.set_string(cockpit_mod.F_DISPLAY, base_display_layout["fallback_display_name"])
-                changed = True
-                log(f"display MFD asignado ({cbin_p.name}): {base_display_layout['fallback_display_name']}")
-            motec_b = base_display_layout.get("motec_bytes")
-            if motec_b:
-                motec_p = cbin_p.parent / "motecdisplay.bin"
-                if motec_p.is_file():
-                    if backup_cb:
-                        backup_cb(motec_p)
-                elif created_files is not None:
-                    created_files.append(motec_p)
-                motec_p.write_bytes(motec_b)
+            if custom_name:
+                if cur_disp.lower() != custom_name.lower():
+                    cb.set_string(cockpit_mod.F_DISPLAY, custom_name)
+                    changed = True
+                    log(f"HUD AC asignado ({cbin_p.name}): {custom_name} (reemplaza '{cur_disp or 'ninguno'}')")
+            elif fallback_name:
+                if not cur_disp or cur_disp.lower() == "display_dummy_xxxx":
+                    cb.set_string(cockpit_mod.F_DISPLAY, fallback_name)
+                    changed = True
+                    log(f"display MFD asignado ({cbin_p.name}): {fallback_name}")
+            if custom_name or fallback_name:
+                motec_b = base_display_layout.get("motec_bytes")
+                if motec_b:
+                    motec_p = cbin_p.parent / "motecdisplay.bin"
+                    if motec_p.is_file():
+                        if backup_cb:
+                            backup_cb(motec_p)
+                    elif created_files is not None:
+                        created_files.append(motec_p)
+                    motec_p.write_bytes(motec_b)
 
         if changed:
             if backup_cb:
@@ -834,6 +910,10 @@ def _emit_kn5_3d_into_car(
     mat_paths_nonlight = mat_res.get("mat_paths_nonlight") or {}
     mat_paths_redlight = mat_res.get("mat_paths_redlight") or {}
     mirror_mat_ids = mat_res.get("mirror_mat_ids") or set()
+    mirror_nodes = set(getattr(plan, "mirror_nodes", None) or set())
+    mirror_mtx_path = mat_res.get("mirror_mtx")
+    mirror_node_mats = {ni: mirror_mtx_path for ni in mirror_nodes if mirror_mtx_path}
+    node_z_nudges = dict(getattr(plan, "display_z_nudges", None) or {})
     mat_uv_scales = mat_res.get("mat_uv_scales") or {}
     mat_ao_maps = mat_res.get("mat_ao_maps") or {}
     meb_reports = {}
@@ -877,6 +957,9 @@ def _emit_kn5_3d_into_car(
             mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
             mat_paths_nonlight=mat_paths_nonlight, mat_paths_redlight=mat_paths_redlight,
             mirror_mat_ids=mirror_mat_ids,
+            mirror_nodes=mirror_nodes,
+            node_z_nudges=node_z_nudges,
+            node_force_materials=mirror_node_mats,
             min_sphere_radius=min_sphere_radius,
             meb_reports=meb_reports,
         )
@@ -999,7 +1082,11 @@ def _emit_kn5_3d_into_car(
         lod_items_getter=lambda p: p.by_role.get("STEERINGWHEEL_LODA") or p.by_role.get("STEERINGWHEEL_CPIT", []),
     )
 
-    def add_cpit(items, tag, rkind, offset=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0), with_dmg=False, force_mat=None, disp_rect=None, led_uvs=None, extra_node_mats=None, disp_kinds=None):
+    def add_cpit(
+        items, tag, rkind, offset=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0),
+        with_dmg=False, force_mat=None, disp_rect=None, disp_rects=None,
+        planar_lcd=False, led_uvs=None, extra_node_mats=None, disp_kinds=None,
+    ):
         if not items:
             return
         chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
@@ -1009,8 +1096,9 @@ def _emit_kn5_3d_into_car(
                 force_material=force_mat, node_force_materials=extra_node_mats,
                 mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
                 mat_paths_nonlight=mat_paths_nonlight, mat_paths_redlight=mat_paths_redlight,
-                mirror_mat_ids=mirror_mat_ids,
-                display_uv_rect=disp_rect, rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
+                mirror_mat_ids=mirror_mat_ids, mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+                display_uv_rect=disp_rect, display_uv_rects=disp_rects, planar_lcd_uvs=planar_lcd,
+                rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
             )
             if arrs0 is None:
                 continue
@@ -1046,17 +1134,20 @@ def _emit_kn5_3d_into_car(
     ]
     win_cpit_all = _dedup_items(plan.by_role.get("WINDOWS_CPIT", []), win_loda_cabin)
 
-    add_cpit(int_all, "interior", "interior")
+    add_cpit(int_all, "interior", "interior", extra_node_mats=mirror_node_mats or None)
     sw_items = plan.by_role.get("STEERINGWHEEL_CPIT", [])
     sw_dm = G.resolve_display_mappings(
         kn5, sw_items, base_display_layout, mat_res,
         ac_data=(base_display_layout or {}).get("ac_data"),
     )
+    sw_node_mats = {**mirror_node_mats, **sw_dm["node_force_materials"]}
     add_cpit(
         sw_items, "steeringwheel", "steer", offset=steer_off, quat=steer_quat,
-        disp_rect=(sw_dm["display_uv_rect"] if sw_dm["node_force_materials"] else None),
+        disp_rect=(sw_dm["display_uv_rect"] if (sw_node_mats or sw_dm.get("display_uv_rects")) else None),
+        disp_rects=sw_dm.get("display_uv_rects"),
+        planar_lcd=bool(sw_dm.get("custom_hud")),
         led_uvs=sw_dm["led_uv_map"],
-        extra_node_mats=sw_dm["node_force_materials"],
+        extra_node_mats=sw_node_mats,
         disp_kinds=sw_dm["display_node_kinds"],
     )
     dm_res = G.resolve_display_mappings(
@@ -1068,25 +1159,34 @@ def _emit_kn5_3d_into_car(
         eff_led_uvs.setdefault(k, v)
     lcd_only = dm_res["lcd_items"]
     led_only = dm_res["led_items"]
+    disp_rect_eff = dm_res["display_uv_rect"] if (display_uv_rect or dm_res.get("display_uv_rects")) else G.DEFAULT_MFD_LAYOUT["lcd_uv"]
+    disp_rects_eff = dm_res.get("display_uv_rects")
+    planar_lcd_eff = bool(dm_res.get("custom_hud"))
     if lcd_only:
         add_cpit(
             lcd_only, "display", "display",
             force_mat=mat_res["lcd_mtx"],
-            disp_rect=dm_res["display_uv_rect"] if display_uv_rect else G.DEFAULT_MFD_LAYOUT["lcd_uv"],
+            disp_rect=disp_rect_eff,
+            disp_rects=disp_rects_eff,
+            planar_lcd=planar_lcd_eff,
             led_uvs=eff_led_uvs,
         )
     if led_only:
         add_cpit(
             led_only, "display_lights", "display",
             force_mat=mat_res.get("lcd_light_mtx") or mat_res["lcd_mtx"],
-            disp_rect=dm_res["display_uv_rect"] if display_uv_rect else G.DEFAULT_MFD_LAYOUT["lcd_uv"],
+            disp_rect=disp_rect_eff,
+            disp_rects=disp_rects_eff,
+            planar_lcd=planar_lcd_eff,
             led_uvs=eff_led_uvs,
         )
     if not lcd_only and not led_only and disp_items:
         add_cpit(
             disp_items, "display", "display",
             force_mat=mat_res["lcd_mtx"],
-            disp_rect=display_uv_rect or G.DEFAULT_MFD_LAYOUT["lcd_uv"],
+            disp_rect=disp_rect_eff,
+            disp_rects=disp_rects_eff,
+            planar_lcd=planar_lcd_eff,
             led_uvs=eff_led_uvs,
         )
     add_cpit(win_cpit_all, "windows", "windows")
@@ -2089,13 +2189,27 @@ def swap_mod_3d(
         log(f"altura KN5 normalizada al suelo AMS 2 ({plan.ground_y_offset:+.3f} m)")
     log(f"clasificado: {len(plan.assignments)} mallas · {plan.drive_side} · dims={plan.dimensions}")
     loaded_lods = KB.load_ac_lods(kp, ac_root, overrides=overrides, ac_data=acd, ground_y_offset=plan.ground_y_offset, log=log)
+    new_name = new_key = new_display = ""
+    if mode == "clone":
+        raw_name = (clone_name or f"{car_info['name']}_{kn5_tag[:12]}").strip()
+        new_name = re.sub(r"[^A-Za-z0-9_]+", "_", raw_name).strip("_")[:38]
+        if not new_name or not new_name[0].isalpha():
+            new_name = "mod_" + new_name
+        new_key = new_name.lower()
+        new_display = (clone_display or f"{car_info['display']} ({kp.stem})").strip()
+        custom_hud_name = f"display_{new_key}"
+    else:
+        cf_tag = re.sub(r"[^a-z0-9_]+", "_", (car_info.get("car_folder") or car_info.get("name") or kn5_tag).lower()).strip("_") or kn5_tag
+        custom_hud_name = f"display_{cf_tag}"
+
     raw_display_layout = (
         _extract_vanilla_display_layout(src_root, car_info)
         if source_kind == "vanilla"
         else _extract_base_display_layout(src_root, car_info.get("cockpit_vhf_rel"))
     )
     base_display_layout = _ensure_display_and_telemetry(
-        kn5, src_root, source_kind, car_info, plan, acd, raw_display_layout, log=log,
+        kn5, src_root, source_kind, car_info, plan, acd, raw_display_layout,
+        custom_hud_name=custom_hud_name, skin_dir=resolved_skin, log=log,
     )
     if base_display_layout:
         log(f"display base detectado: LCD UV={tuple(round(x, 3) for x in base_display_layout['lcd_uv'])}, {len(base_display_layout['rpm_leds'])} LEDs RPM, {len(base_display_layout.get('warn_leds', []))} alertas")
@@ -2184,6 +2298,11 @@ def swap_mod_3d(
                 car_info.get("visual_dims") or {}, plan, backup_cb=backup.backup_file, log=log,
             )
 
+        _write_custom_hud_files(
+            src_root, base_display_layout,
+            backup_cb=backup.backup_file, created_files=created, log=log,
+        )
+
         eye_updated = False
         if car_info.get("cockpit_bin_rel"):
             cbin_p = src_root / car_info["cockpit_bin_rel"]
@@ -2226,13 +2345,6 @@ def swap_mod_3d(
 
     # ========================================================================= MODE 2: CLONE AS INDEPENDENT NEW CAR IN AMS 2
     if mode == "clone":
-        raw_name = (clone_name or f"{car_info['name']}_{kn5_tag[:12]}").strip()
-        new_name = re.sub(r"[^A-Za-z0-9_]+", "_", raw_name).strip("_")[:38]
-        if not new_name or not new_name[0].isalpha():
-            new_name = "mod_" + new_name
-        new_key = new_name.lower()
-        new_display = (clone_display or f"{car_info['display']} ({kp.stem})").strip()
-
         orig_key = car_info["name"].lower()
         orig_car_dir = (src_root / car_info["car_dir_rel"]).resolve()
         veh_root = (src_root / "Vehicles") if source_kind == "vanilla" else orig_car_dir.parent
@@ -2401,11 +2513,12 @@ def swap_mod_3d(
             log=log,
         )
 
-        # Calibrate cloned cockpit.bin gauges & fallback MFD display / motecdisplay.bin
+        # Calibrate cloned cockpit.bin gauges & custom AC HUD / fallback MFD + motecdisplay.bin
+        _write_custom_hud_files(src_root, base_display_layout, created_files=created_files, log=log)
         for cbin_cand in sorted(new_car_dir.glob("*_cockpit.bin")):
             _apply_cockpit_bin_upgrades(
                 cbin_cand, plan, acd, base_display_layout,
-                align_cockpit_cam=False, log=log,
+                align_cockpit_cam=False, created_files=created_files, log=log,
             )
 
         # Clean .rcf / _hr.rcf pointing to all KN5 liveries (and preserving source mod tyre texture swaps!)
@@ -2663,6 +2776,8 @@ def swap_mod_3d(
             dst_mod, car_info.get("sdf_rel"), car_info.get("cdf_rel"), car_info.get("vdfm_rel"),
             car_info.get("visual_dims") or {}, plan, log=log,
         )
+
+    _write_custom_hud_files(dst_mod, base_display_layout, log=log)
 
     eye_updated = False
     if car_info.get("cockpit_bin_rel"):

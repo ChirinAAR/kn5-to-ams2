@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from ..mesh import blend_bridge as BB, donor_layout as L, meb_read as R, meb_write as W
-from . import ac_data as ac_mod, kn5_classify, kn5_decimate, kn5_geometry as G, kn5_materials, kn5_read, kn5_vhf
+from . import ac_data as ac_mod, kn5_classify, kn5_decimate, kn5_geometry as G, kn5_hud, kn5_materials, kn5_read, kn5_vhf
 
 CORNER_TO_AMS = {"FL": "lf", "FR": "rf", "RL": "lr", "RR": "rr"}
 AMS_TO_CORNER = {"lf": "FL", "rf": "FR", "lr": "RL", "rr": "RR"}
@@ -118,6 +118,9 @@ def _emit_part_lods(
     mat_paths_nonlight: dict | None = None,
     mat_paths_redlight: dict | None = None,
     mirror_mat_ids: set | None = None,
+    mirror_nodes: set | None = None,
+    node_z_nudges: dict | None = None,
+    node_force_materials: dict | None = None,
     min_sphere_radius: float = 0.0,
     max_verts: int = G.MAX_VERTS_PER_MEB,
     max_tris: int = G.MAX_TRIS_PER_MEB,
@@ -135,11 +138,14 @@ def _emit_part_lods(
             pivot_offset_ams2=pivot_offset,
             pivot_quat_xyzw=pivot_quat,
             force_material=force_material,
+            node_force_materials=node_force_materials,
             mat_uv_scales=mat_uv_scales,
             mat_ao_maps=mat_ao_maps,
             mat_paths_nonlight=mat_paths_nonlight,
             mat_paths_redlight=mat_paths_redlight,
             mirror_mat_ids=mirror_mat_ids,
+            mirror_nodes=mirror_nodes,
+            node_z_nudges=node_z_nudges,
         )
         if arrs0 is None:
             continue
@@ -274,6 +280,9 @@ def append_ac_lod_mebs(
         l_mat_paths = lm.get("mat_paths") or {}
         if not l_mat_paths:
             continue
+        lod_mirror_nodes = set(getattr(lod_plan, "mirror_nodes", None) or set())
+        lod_z_nudges = dict(getattr(lod_plan, "display_z_nudges", None) or {})
+        lod_mirror_mats = {ni: lm["mirror_mtx"] for ni in lod_mirror_nodes if lm.get("mirror_mtx")} or None
         chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
         lod_arrs_list = []
         for ch in chunks:
@@ -281,11 +290,14 @@ def append_ac_lod_mebs(
                 lod_kn5, ch, l_mat_paths,
                 pivot_offset_ams2=pivot_offset,
                 pivot_quat_xyzw=pivot_quat,
+                node_force_materials=lod_mirror_mats,
                 mat_uv_scales=lm.get("mat_uv_scales"),
                 mat_ao_maps=lm.get("mat_ao_maps"),
                 mat_paths_nonlight=lm.get("mat_paths_nonlight"),
                 mat_paths_redlight=lm.get("mat_paths_redlight"),
                 mirror_mat_ids=lm.get("mirror_mat_ids"),
+                mirror_nodes=lod_mirror_nodes,
+                node_z_nudges=lod_z_nudges,
             )
             if arrs0 is not None and len(arrs0["tris"]) > 0:
                 lod_arrs_list.extend(G._split_arrays_by_verts(arrs0, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB))
@@ -392,6 +404,10 @@ def convert_standalone(
     mat_paths_nonlight = mat_res.get("mat_paths_nonlight") or {}
     mat_paths_redlight = mat_res.get("mat_paths_redlight") or {}
     mirror_mat_ids = mat_res.get("mirror_mat_ids") or set()
+    mirror_nodes = set(getattr(plan, "mirror_nodes", None) or set())
+    mirror_mtx_path = mat_res.get("mirror_mtx")
+    mirror_node_mats = {ni: mirror_mtx_path for ni in mirror_nodes if mirror_mtx_path}
+    node_z_nudges = dict(getattr(plan, "display_z_nudges", None) or {})
     mat_uv_scales = mat_res.get("mat_uv_scales") or {}
     mat_ao_maps = mat_res.get("mat_ao_maps") or {}
     meb_reports = {}
@@ -422,6 +438,8 @@ def convert_standalone(
             role_kind=rkind, lod_ratios=lods_cfg, with_dmg=dmg,
             encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
             mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
+            mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+            node_force_materials=mirror_node_mats or None,
             meb_reports=meb_reports,
         )
         if has_ac_lods:
@@ -514,10 +532,31 @@ def convert_standalone(
             )
         ext_groups += s_grps
 
-    # --- Build display UV & LED layout (defaulting to universal MFD layout so all screens/LEDs work) ---
+    # --- Build display UV & LED layout (custom AC HUD `.bgui`/`.dds` when display exists, else universal MFD) ---
     disp_all_items = list(plan.by_role.get("DISPLAY_CPIT", [])) + list(plan.by_role.get("STEERINGWHEEL_CPIT", []))
-    dm_map = G.resolve_display_mappings(kn5, disp_all_items, G.DEFAULT_MFD_LAYOUT, mat_res, ac_data=acd)
+    custom_hud = None
+    if disp_all_items:
+        try:
+            custom_hud = kn5_hud.build_custom_ac_hud(
+                kn5, plan, f"display_{car_key}", ac_data=acd, car_key=car_key, skin_dir=skin_dir,
+            )
+            if custom_hud:
+                for key in ("bgui", "dds"):
+                    rel = custom_hud.get(f"{key}_rel")
+                    raw = custom_hud.get(f"{key}_bytes")
+                    if rel and raw:
+                        dst = out / rel.replace("\\", "/")
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(raw)
+                if custom_hud.get("motec_bytes"):
+                    (veh_dir / "motecdisplay.bin").write_bytes(custom_hud["motec_bytes"])
+        except Exception as e:
+            log(f"warning: custom HUD generation skipped ({e})")
+            custom_hud = None
+    dm_map = G.resolve_display_mappings(kn5, disp_all_items, custom_hud or G.DEFAULT_MFD_LAYOUT, mat_res, ac_data=acd)
     _def_lcd_uv = dm_map["display_uv_rect"]
+    _disp_uv_rects = dm_map.get("display_uv_rects")
+    _planar_lcd = bool(dm_map.get("custom_hud"))
     led_uv_map = dm_map["led_uv_map"]
     node_force_mats = dm_map["node_force_materials"]
     disp_node_kinds = dm_map["display_node_kinds"]
@@ -525,7 +564,8 @@ def convert_standalone(
     # --- Cockpit view objects (`*_cockpit.vhf`) ---
     def add_cpit_role(
         items, stem_base, rkind, offset=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0),
-        with_dmg=False, force_mat=None, extra_node_mats=None, disp_rect=None, led_uvs=None, disp_kinds=None,
+        with_dmg=False, force_mat=None, extra_node_mats=None, disp_rect=None, disp_rects=None,
+        planar_lcd=False, led_uvs=None, disp_kinds=None,
     ):
         chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
         for ci, ch in enumerate(chunks, start=1):
@@ -534,7 +574,9 @@ def convert_standalone(
                 force_material=force_mat, node_force_materials=extra_node_mats,
                 mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
                 mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
-                display_uv_rect=disp_rect, rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
+                mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+                display_uv_rect=disp_rect, display_uv_rects=disp_rects, planar_lcd_uvs=planar_lcd,
+                rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
             )
             if arrs0 is None:
                 continue
@@ -561,18 +603,20 @@ def convert_standalone(
                 })
 
     if plan.by_role.get("INTERIOR_CPIT"):
-        add_cpit_role(plan.by_role["INTERIOR_CPIT"], f"{car_key}_interior", "interior")
+        add_cpit_role(plan.by_role["INTERIOR_CPIT"], f"{car_key}_interior", "interior", extra_node_mats=mirror_node_mats or None)
     if plan.by_role.get("STEERINGWHEEL_CPIT"):
         add_cpit_role(
             plan.by_role["STEERINGWHEEL_CPIT"], f"{car_key}_steeringwheel", "steer",
             offset=steer_off, quat=steer_quat,
-            extra_node_mats=node_force_mats, disp_rect=_def_lcd_uv,
+            extra_node_mats={**mirror_node_mats, **node_force_mats},
+            disp_rect=_def_lcd_uv, disp_rects=_disp_uv_rects, planar_lcd=_planar_lcd,
             led_uvs=led_uv_map, disp_kinds=disp_node_kinds,
         )
     if plan.by_role.get("DISPLAY_CPIT"):
         add_cpit_role(
             plan.by_role["DISPLAY_CPIT"], f"{car_key}_display", "display",
-            extra_node_mats=node_force_mats, disp_rect=_def_lcd_uv,
+            extra_node_mats={**mirror_node_mats, **node_force_mats},
+            disp_rect=_def_lcd_uv, disp_rects=_disp_uv_rects, planar_lcd=_planar_lcd,
             led_uvs=led_uv_map, disp_kinds=disp_node_kinds,
         )
     if plan.by_role.get("WINDOWS_CPIT") or plan.by_role.get("WINDOWS_LODA"):
@@ -745,12 +789,17 @@ def build_for_project(
     mat_paths_nonlight = mat_res.get("mat_paths_nonlight") or {}
     mat_paths_redlight = mat_res.get("mat_paths_redlight") or {}
     mirror_mat_ids = mat_res.get("mirror_mat_ids") or set()
+    mirror_nodes = set(getattr(plan, "mirror_nodes", None) or set())
+    mirror_mtx_path = mat_res.get("mirror_mtx")
+    mirror_node_mats = {ni: mirror_mtx_path for ni in mirror_nodes if mirror_mtx_path}
+    node_z_nudges = dict(getattr(plan, "display_z_nudges", None) or {})
     mat_uv_scales = mat_res.get("mat_uv_scales") or {}
     mat_ao_maps = mat_res.get("mat_ao_maps") or {}
 
     def extract_arrs(
         items, *, pivot_offset_ams2=(0.0, 0.0, 0.0), pivot_quat_xyzw=(0.0, 0.0, 0.0, 1.0),
-        force_material=None, node_force_materials=None, display_uv_rect=None, rpm_led_uvs=None, display_node_kinds=None,
+        force_material=None, node_force_materials=None, display_uv_rect=None, display_uv_rects=None,
+        planar_lcd_uvs=False, rpm_led_uvs=None, display_node_kinds=None,
     ):
         return G._extract_group_arrays(
             kn5, items, mat_paths,
@@ -758,7 +807,10 @@ def build_for_project(
             force_material=force_material, node_force_materials=node_force_materials,
             mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
             mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
-            display_uv_rect=display_uv_rect, rpm_led_uvs=rpm_led_uvs, display_node_kinds=display_node_kinds,
+            mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+            display_uv_rect=display_uv_rect, display_uv_rects=display_uv_rects,
+            planar_lcd_uvs=planar_lcd_uvs, rpm_led_uvs=rpm_led_uvs,
+            display_node_kinds=display_node_kinds,
         )
 
     def write_slot(st, arrs, role_kind, cpit=False, extra_nodes_target=None, extra_prefix="part",
@@ -894,10 +946,10 @@ def build_for_project(
         steer_off, steer_quat = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac)
     int_ext_items = plan.by_role.get("INTERIOR_LODA") or plan.by_role.get("INTERIOR_CPIT", [])
     if int_ext_items and host_int_ext:
-        write_slot(host_int_ext, extract_arrs(int_ext_items), "interior",
+        write_slot(host_int_ext, extract_arrs(int_ext_items, node_force_materials=mirror_node_mats or None), "interior",
                    extra_nodes_target=extra_ext_vhf_nodes, extra_prefix="int_ext")
     if plan.by_role.get("INTERIOR_CPIT") and host_int_cpit:
-        write_slot(host_int_cpit, extract_arrs(plan.by_role["INTERIOR_CPIT"]), "interior",
+        write_slot(host_int_cpit, extract_arrs(plan.by_role["INTERIOR_CPIT"], node_force_materials=mirror_node_mats or None), "interior",
                    cpit=True, extra_nodes_target=extra_cpit_vhf_nodes, extra_prefix="interior")
     if (plan.by_role.get("STEERINGWHEEL_LODA") or plan.by_role.get("STEERINGWHEEL_CPIT")) and host_steer_ext:
         st_items = plan.by_role.get("STEERINGWHEEL_LODA") or plan.by_role["STEERINGWHEEL_CPIT"]
@@ -909,14 +961,40 @@ def build_for_project(
         else None
     )
     proj_disp_all = list(plan.by_role.get("DISPLAY_CPIT", [])) + list(plan.by_role.get("STEERINGWHEEL_CPIT", []))
-    proj_dm = G.resolve_display_mappings(kn5, proj_disp_all, donor_disp_layout, mat_res, ac_data=acd)
+    proj_custom_hud = None
+    if proj_disp_all:
+        try:
+            proj_custom_hud = kn5_hud.build_custom_ac_hud(
+                kn5, plan, f"display_{car_key}", ac_data=acd, car_key=car_key, skin_dir=skin_dir,
+            )
+            if proj_custom_hud:
+                for key in ("bgui", "dds"):
+                    rel = proj_custom_hud.get(f"{key}_rel")
+                    raw = proj_custom_hud.get(f"{key}_bytes")
+                    if rel and raw:
+                        dst = assets_dir.joinpath(*rel.replace("/", "\\").split("\\"))
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        dst.write_bytes(raw)
+                        extra_pak_files[rel.replace("/", "\\").lower()] = str(dst.relative_to(out_dir)).replace("\\", "/")
+                if proj_custom_hud.get("motec_bytes"):
+                    m_rel = f"vehicles\\{car_key}\\motecdisplay.bin"
+                    m_dst = assets_dir.joinpath(*m_rel.split("\\"))
+                    m_dst.parent.mkdir(parents=True, exist_ok=True)
+                    m_dst.write_bytes(proj_custom_hud["motec_bytes"])
+                    extra_pak_files[m_rel] = str(m_dst.relative_to(out_dir)).replace("\\", "/")
+        except Exception as e:
+            log(f"warning: custom HUD generation skipped in project build ({e})")
+            proj_custom_hud = None
+    proj_dm = G.resolve_display_mappings(kn5, proj_disp_all, proj_custom_hud or donor_disp_layout, mat_res, ac_data=acd)
     if plan.by_role.get("STEERINGWHEEL_CPIT") and host_steer_cpit:
         write_slot(
             host_steer_cpit,
             extract_arrs(
                 plan.by_role["STEERINGWHEEL_CPIT"], pivot_offset_ams2=steer_off, pivot_quat_xyzw=steer_quat,
-                node_force_materials=proj_dm["node_force_materials"],
+                node_force_materials={**mirror_node_mats, **proj_dm["node_force_materials"]},
                 display_uv_rect=proj_dm["display_uv_rect"],
+                display_uv_rects=proj_dm.get("display_uv_rects"),
+                planar_lcd_uvs=bool(proj_dm.get("custom_hud")),
                 rpm_led_uvs=proj_dm["led_uv_map"],
                 display_node_kinds=proj_dm["display_node_kinds"],
             ),
@@ -927,8 +1005,10 @@ def build_for_project(
             host_display_cpit,
             extract_arrs(
                 plan.by_role["DISPLAY_CPIT"],
-                node_force_materials=proj_dm["node_force_materials"],
+                node_force_materials={**mirror_node_mats, **proj_dm["node_force_materials"]},
                 display_uv_rect=proj_dm["display_uv_rect"],
+                display_uv_rects=proj_dm.get("display_uv_rects"),
+                planar_lcd_uvs=bool(proj_dm.get("custom_hud")),
                 rpm_led_uvs=proj_dm["led_uv_map"],
                 display_node_kinds=proj_dm["display_node_kinds"],
             ),

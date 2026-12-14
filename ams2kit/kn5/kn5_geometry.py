@@ -220,7 +220,7 @@ def resolve_needle_pivot_ams2(kn5: Kn5File, items: list, pivot_mat_ac, sibling_p
     return noff, nquat
 
 
-def _map_lcd_uvs(p_loc: np.ndarray, n_loc: np.ndarray, uv: np.ndarray, rect: tuple) -> np.ndarray:
+def _map_lcd_uvs(p_loc: np.ndarray, n_loc: np.ndarray, uv: np.ndarray, rect: tuple, *, planar_only: bool = False) -> np.ndarray:
     """Map an LCD screen mesh cleanly onto `rect=(u0, v0, u1, v1)` facing the driver upright & un-mirrored."""
     du0, dv0, du1, dv1 = rect
     # Build orthonormal screen plane basis in AMS 2 local space (+Z toward driver, +X driver-left, +Y up):
@@ -259,7 +259,7 @@ def _map_lcd_uvs(p_loc: np.ndarray, n_loc: np.ndarray, uv: np.ndarray, rect: tup
     v_span = v_hi - v_lo
 
     use_existing = False
-    if 1e-3 <= u_span <= 1.25 and 1e-3 <= v_span <= 1.25 and len(p_loc) <= 24:
+    if not planar_only and 1e-3 <= u_span <= 1.25 and 1e-3 <= v_span <= 1.25 and len(p_loc) <= 24:
         nu_raw = (uv[:, 0] - u_lo) / u_span
         nv_raw = (uv[:, 1] - v_lo) / v_span
         du = nu_raw - nu_raw.mean()
@@ -565,8 +565,21 @@ def resolve_display_mappings(
     for i, a in enumerate(warn_list):
         led_uv_map[a.node_idx] = warn_slots[i % len(warn_slots)]
 
+    preset_led_uvs = layout.get("led_uv_map") or {}
+    for ni, rect_v in preset_led_uvs.items():
+        if ni in node_kinds:
+            led_uv_map[ni] = tuple(rect_v)
+
+    panel_rects = layout.get("panel_uv_rects") or {}
+    display_uv_rects = {
+        a.node_idx: tuple(panel_rects.get(a.node_idx, lcd_uv))
+        for a in lcd_items
+    }
+
     return {
         "display_uv_rect": lcd_uv,
+        "display_uv_rects": display_uv_rects,
+        "custom_hud": bool(layout.get("bgui_bytes")),
         "led_uv_map": led_uv_map,
         "node_force_materials": node_force_mats,
         "display_node_kinds": node_kinds,
@@ -589,7 +602,11 @@ def _extract_group_arrays(
     mat_paths_nonlight: dict | None = None,
     mat_paths_redlight: dict | None = None,
     mirror_mat_ids: set | None = None,
+    mirror_nodes: set | None = None,
+    node_z_nudges: dict | None = None,
     display_uv_rect: tuple | None = None,
+    display_uv_rects: dict | None = None,
+    planar_lcd_uvs: bool = False,
     rpm_led_uvs: dict | None = None,
     display_node_kinds: dict | None = None,
 ):
@@ -627,6 +644,12 @@ def _extract_group_arrays(
             n_loc[bad_n] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
             nl[bad_n] = 1.0
         n_loc /= nl
+        if node_z_nudges and a.node_idx in node_z_nudges:
+            # Nudge coplanar LCD or rear-camera quads forward toward driver (+Z in AMS 2) to eliminate Z-fighting
+            n_dir = n_loc.copy()
+            if float(n_dir[:, 2].mean()) < 0.0:
+                n_dir = -n_dir
+            p_loc = p_loc + n_dir * float(node_z_nudges[a.node_idx])
 
         # UV0: AC stores v_kn5 = -v_fbx (mostly in [-1, 0]); normalize to DirectX V-down [0, 1] by +1.0
         uv = node.uv.astype(np.float64).copy()
@@ -635,15 +658,16 @@ def _extract_group_arrays(
         # Dashboard Motec LCD & RPM/warning shift-LED UV remapping (works in both DISPLAY_CPIT and STEERINGWHEEL_CPIT)
         dkind = display_node_kinds.get(a.node_idx, "") if display_node_kinds else ""
         is_disp_or_led = bool(dkind) or (a.role == "DISPLAY_CPIT") or bool(rpm_led_uvs and a.node_idx in rpm_led_uvs)
+        node_lcd_rect = (display_uv_rects or {}).get(a.node_idx) or display_uv_rect
         if rpm_led_uvs and a.node_idx in rpm_led_uvs:
             uv = _map_led_uvs(p_loc, uv, rpm_led_uvs[a.node_idx])
-        elif display_uv_rect is not None and (dkind == "LCD" or (not dkind and a.role == "DISPLAY_CPIT")):
-            uv = _map_lcd_uvs(p_loc, n_loc, uv, display_uv_rect)
+        elif node_lcd_rect is not None and (dkind == "LCD" or (not dkind and a.role == "DISPLAY_CPIT")):
+            uv = _map_lcd_uvs(p_loc, n_loc, uv, node_lcd_rect, planar_only=planar_lcd_uvs)
 
         # Live AMS 2 rearview mirror UV mapping (COMMON_MIRROR.dds):
         # Verified on porsche_992_cup: LEFT x>0.35 -> u in [0.50, 0.98], RIGHT x<-0.35 -> u in [0.02, 0.50],
         # CENTER -> u in [0.02, 0.98], always corr(x, u) = +1.0 and corr(y, v) = -1.0.
-        is_mirror_mesh = bool(mirror_mat_ids and a.mat_id in mirror_mat_ids)
+        is_mirror_mesh = bool((mirror_mat_ids and a.mat_id in mirror_mat_ids) or (mirror_nodes and a.node_idx in mirror_nodes))
         if is_mirror_mesh and len(p_ams) >= 3:
             cx_m = float(p_ams[:, 0].mean())
             x_lo, x_hi = float(p_ams[:, 0].min()), float(p_ams[:, 0].max())

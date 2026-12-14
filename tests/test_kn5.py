@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from ams2kit import cockpit, donor, materials, textures
-from ams2kit.kn5 import ac_data, kn5_build, kn5_classify, kn5_geometry, kn5_read, kn5_vhf, mod_swap
+from ams2kit.kn5 import ac_data, kn5_build, kn5_classify, kn5_geometry, kn5_hud, kn5_read, kn5_vhf, mod_swap
 from ams2kit.mesh import meb_read
 
 KN5_SAMPLE_DIR = Path(r"c:\Users\Usuario\Desktop\analizar\KN5 assetto corsa")
@@ -1517,7 +1517,8 @@ class TestDisplayAndGauges(unittest.TestCase):
             kf = kn5_read.parse_kn5(f488)
             pf = kn5_classify.classify_kn5(kf)
             f_disp = {a.node_name for a in pf.by_role.get("DISPLAY_CPIT", [])}
-            self.assertEqual(len(f_disp), 17)
+            self.assertEqual(len(f_disp), 16)
+            self.assertNotIn("Geo_Display_001_001_002", f_disp)
             self.assertIn("Geo_Display_001_001", f_disp)
             self.assertEqual(
                 kn5_classify.classify_display_node(kf, next(a.node_idx for a in pf.by_role["DISPLAY_CPIT"] if a.node_name == "RPM_LED_LIMITER_1")),
@@ -1528,17 +1529,46 @@ class TestDisplayAndGauges(unittest.TestCase):
         sc = dec_dir / "stockcar2025_decrypted.kn5"
         if sc.is_file():
             ks = kn5_read.parse_kn5(sc)
-            ps = kn5_classify.classify_kn5(ks)
+            sc_ac = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\stockcar_corolla_2026")
+            asc = ac_data.load_ac_data(sc_ac) if sc_ac.is_dir() else None
+            ps = kn5_classify.classify_kn5(ks, ac_data=asc)
             s_disp = {a.node_name for a in ps.by_role.get("DISPLAY_CPIT", [])}
+            s_skip = {a.node_name for a in ps.by_role.get("SKIP", [])}
             s_sw_disp = {
-                a.node_name: kn5_classify.classify_display_node(ks, a.node_idx)
+                a.node_name: kn5_classify.classify_display_node(ks, a.node_idx, ac_data=asc)
                 for a in ps.by_role.get("STEERINGWHEEL_CPIT", [])
-                if kn5_classify.classify_display_node(ks, a.node_idx)
+                if kn5_classify.classify_display_node(ks, a.node_idx, ac_data=asc)
             }
             self.assertIn("telaft.002", s_disp)
             self.assertNotIn("telaft.001", s_disp)
+            self.assertNotIn("MIRRORFT", s_disp)
             self.assertEqual(s_sw_disp.get("tela"), "LCD")
             self.assertEqual(sum(1 for k, v in s_sw_disp.items() if k.startswith("lrpm") and v == "RPM_LED"), 14)
+            # Coplanar overlay & backing skipped cleanly, while tela inherits meudedinhos & MIRRORFT uses mirror shader
+            self.assertIn("dedostela", s_skip)
+            self.assertIn("fundotela", s_skip)
+            self.assertIn("MIRRORFT", {ks.nodes[ni].name for ni in ps.mirror_nodes})
+            self.assertIn("tela", {ks.nodes[ni].name for ni in ps.display_bg_overrides})
+            self.assertIn("tela", {ks.nodes[ni].name for ni in ps.display_z_nudges})
+            self.assertIn("MIRRORFT", {ks.nodes[ni].name for ni in ps.display_z_nudges})
+
+        gin_kn5 = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\Ginetta_G61_Evo\gineta_g61.kn5")
+        if gin_kn5.is_file():
+            kg = kn5_read.parse_kn5(gin_kn5)
+            ag = ac_data.load_ac_data(gin_kn5.parent)
+            self.assertGreaterEqual(len(ag.get("digital", {}).get("items", [])), 15)
+            pg = kn5_classify.classify_kn5(kg, ac_data=ag)
+            g_disp = {a.node_name for a in pg.by_role.get("DISPLAY_CPIT", [])}
+            g_sw = {
+                a.node_name: kn5_classify.classify_display_node(kg, a.node_idx, ac_data=ag)
+                for a in pg.by_role.get("STEERINGWHEEL_CPIT", [])
+                if kn5_classify.classify_display_node(kg, a.node_idx, ac_data=ag)
+            }
+            self.assertEqual(g_sw.get("SWDISPLAY"), "LCD")
+            self.assertEqual(sum(1 for k, v in g_sw.items() if k.upper().startswith("RPMLED") and v == "RPM_LED"), 5)
+            self.assertIn("RACELOGIC", g_disp)
+            self.assertNotIn("DISPLAY_FLAGS", g_disp)
+            self.assertNotIn("GEAR", g_disp)
 
         giul_kn5 = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\alfa_romeo_giulietta_qv\alfa_romeo_giulietta_qv.kn5")
         if giul_kn5.is_file():
@@ -1751,8 +1781,14 @@ class TestDisplayAndGauges(unittest.TestCase):
             lcd_txt = lcd_mtx.read_text(encoding="utf-8")
             self.assertIn("Motec_Emissive", lcd_txt)
             self.assertIn("COMMON_MFD_DIFFUSE.DDS", lcd_txt.upper())
+            cb_p992 = cockpit.CockpitBin((car_dir / "porsche_992_cup_cockpit.bin").read_bytes())
+            self.assertEqual(cb_p992.get_string(cockpit.F_DISPLAY), "display_porsche_992_cup")
+            self.assertTrue((sb / "GUI" / "display_porsche_992_cup.bgui").is_file())
+            self.assertTrue((sb / "GUI" / "display_porsche_992_cup.dds").is_file())
+            self.assertGreater(len(kn5_hud.parse_bgui_widgets((sb / "GUI" / "display_porsche_992_cup.bgui").read_bytes())), 0)
+            self.assertTrue((car_dir / "motecdisplay.bin").is_file())
 
-        # Case B: Ferrari 488 over analog Ruf CTR Yellowbird -> fallback display_porsche_992_gt3r + read-only HRDFPERSISTENT motecdisplay.bin check
+        # Case B: Ferrari 488 over analog Ruf CTR Yellowbird -> custom AC HUD wins AND explicit fallback still works
         with tempfile.TemporaryDirectory() as td:
             sb = Path(td) / "ams2"
             make_sandbox(sb, "ruf_ctr_yellowbird", "ruf_ctr_yellowbird", with_gt3_bff=True)
@@ -1762,13 +1798,19 @@ class TestDisplayAndGauges(unittest.TestCase):
                 import_all_skins=False, generate_lods=False, log=lambda *_: None,
             )
             cb_ruf = cockpit.CockpitBin((Path(rep_ruf["out_dir"]) / "ruf_ctr_yellowbird_cockpit.bin").read_bytes())
-            self.assertEqual(cb_ruf.get_string(cockpit.F_DISPLAY), "display_porsche_992_gt3r")
+            self.assertEqual(cb_ruf.get_string(cockpit.F_DISPLAY), "display_ruf_ctr_yellowbird")
+            self.assertTrue((sb / "GUI" / "display_ruf_ctr_yellowbird.bgui").is_file())
+            self.assertTrue((sb / "GUI" / "display_ruf_ctr_yellowbird.dds").is_file())
+            self.assertTrue((Path(rep_ruf["out_dir"]) / "motecdisplay.bin").is_file())
 
-            # Verify read-only against real AMS 2 install extracts both layout & motecdisplay.bin bytes
+            # Verify explicit fallback mode (custom_hud_name="") extracts donor/Universal MFD layout & motecdisplay.bin
             kf = kn5_read.parse_kn5(f488)
             pf = kn5_classify.classify_kn5(kf)
             ci_ruf = next(c for c in mod_swap.list_installed_mods(ams2_real)["cars"] if "ruf_ctr_yellowbird" in c["crd_rel"].lower())
-            lay_real = mod_swap._ensure_display_and_telemetry(kf, ams2_real, "installed", ci_ruf, pf, {}, None, log=lambda *_: None)
+            lay_real = mod_swap._ensure_display_and_telemetry(
+                kf, ams2_real, "installed", ci_ruf, pf, {}, None,
+                custom_hud_name="", log=lambda *_: None,
+            )
             self.assertEqual(lay_real.get("fallback_display_name"), "display_porsche_992_gt3r")
             self.assertGreater(len(lay_real.get("motec_bytes", b"")), 0)
 
@@ -1811,6 +1853,174 @@ class TestDisplayAndGauges(unittest.TestCase):
                 g_ab = cockpit.get_gauges(cb_ab)
                 self.assertGreater(g_ab["eGauge_Tach"]["points"][-1][1], 100.0)
                 self.assertGreater(g_ab["eGauge_Speed"]["points"][-1][0], 150.0)
+
+    def test_acd_unpack_and_custom_hud_builder(self):
+        # 1. Synthetic Kunos data.acd XOR decryption + INI parsing
+        def pack_synthetic_acd(folder_name: str, files: dict[str, bytes]) -> bytes:
+            key = ac_data._derive_acd_key(folder_name)
+            buf = bytearray(struct.pack("<ii", -1111, 1))
+            klen = len(key)
+            for fname, payload in files.items():
+                nb = fname.encode("utf-8")
+                buf.extend(struct.pack("<I", len(nb)))
+                buf.extend(nb)
+                buf.extend(struct.pack("<I", len(payload)))
+                for idx, b in enumerate(payload):
+                    buf.extend(struct.pack("<I", (b + key[idx % klen]) & 0xFF))
+            return bytes(buf)
+
+        dig_ini = (
+            "[ITEM_0]\nPARENT=SWDISPLAY\nTYPE=GEAR\nPOSITION=0.5, 0.5, 0.0\nSIZE=0.02\nCOLOR=255, 255, 255\nALIGN=CENTER\n"
+            "[ITEM_1]\nPARENT=DASH_LCD\nTYPE=SPEED\nPOSITION=0.2, 0.4, 0.0\nSIZE=0.015\nCOLOR=255, 180, 0\n"
+            "[LED_0]\nOBJECT_NAME=RPM_LED_0\nRPM_SWITCH=5000\nCOLOR=0, 255, 0\n"
+            "[LED_1]\nOBJECT_NAME=RPM_LED_1\nRPM_SWITCH=7500\nCOLOR=255, 0, 0\n"
+        ).encode("utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            car_dir = Path(td) / "synth_car"
+            car_dir.mkdir()
+            (car_dir / "data.acd").write_bytes(pack_synthetic_acd("synth_car", {"digital_instruments.ini": dig_ini}))
+            loaded = ac_data.load_ac_data(car_dir)
+            self.assertIn("data.acd:digital_instruments.ini", loaded["found_files"])
+            self.assertEqual(len(loaded["digital"]["items"]), 2)
+            self.assertEqual(len(loaded["digital"]["rpm_leds"]), 2)
+
+            # Synthetic 2-screen KN5 (steering wheel SWDISPLAY + dash DASH_LCD + 2 RPM_LEDs)
+            blank_tex = textures.dds_dxt1(np.full((8, 8, 4), 120, dtype=np.uint8))
+            mats = [kn5_read.Kn5Material(0, "INT_Display", "ksPerPixel", 0, 0, 0, {}, [("txDiffuse", 0, "d.dds")])]
+            nodes = [
+                kn5_read.Kn5Node(0, None, 0, 1, "ROOT", True),
+                self._dummy_node(1, 0, "COCKPIT_HR"),
+                self._dummy_node(2, 1, "STEER_HR"),
+                self._quad_node(3, 2, "SWDISPLAY", 0, [[-0.05, 0.60, 0.25], [0.05, 0.60, 0.25], [0.05, 0.65, 0.25], [-0.05, 0.65, 0.25]]),
+                self._quad_node(4, 1, "DASH_LCD", 0, [[-0.08, 0.68, 0.35], [0.08, 0.68, 0.35], [0.08, 0.74, 0.35], [-0.08, 0.74, 0.35]]),
+                self._quad_node(5, 1, "RPM_LED_0", 0, [[-0.03, 0.75, 0.35], [-0.01, 0.75, 0.35], [-0.01, 0.76, 0.35], [-0.03, 0.76, 0.35]]),
+                self._quad_node(6, 1, "RPM_LED_1", 0, [[0.01, 0.75, 0.35], [0.03, 0.75, 0.35], [0.03, 0.76, 0.35], [0.01, 0.76, 0.35]]),
+            ]
+            kn5 = kn5_read.Kn5File(
+                Path("synth.kn5"), 5, None,
+                [kn5_read.Kn5Texture("d.dds", 1, blank_tex)],
+                {"d.dds": kn5_read.Kn5Texture("d.dds", 1, blank_tex)},
+                mats, nodes, 0, b"", {},
+            )
+            for n in kn5.nodes:
+                if n.parent is not None:
+                    kn5.nodes[n.parent].children.append(n.index)
+            plan = kn5_classify.classify_kn5(kn5, ac_data=loaded)
+            hud = kn5_hud.build_custom_ac_hud(kn5, plan, "display_synth_car", ac_data=loaded, car_key="synth_car")
+            self.assertIsNotNone(hud)
+            self.assertEqual(hud["panel_count"], 2)
+            self.assertEqual(len(hud["panel_uv_rects"]), 2)
+            # Separate non-overlapping V-bands on the 1024x1024 atlas
+            r0, r1 = hud["panel_uv_rects"][3], hud["panel_uv_rects"][4]
+            self.assertLess(r0[3], r1[1])
+            self.assertTrue(hud["dds_bytes"].startswith(b"DDS "))
+            widgets = kn5_hud.parse_bgui_widgets(hud["bgui_bytes"])
+            w_names = [w["name"] for w in widgets]
+            self.assertIn("display_background", w_names)
+            self.assertIn("Gear", w_names)
+            self.assertIn("Speed", w_names)
+            self.assertGreater(len(hud["motec_bytes"]), 100)
+
+        # 2. Real Ginetta data.acd verification when installed
+        gin_acd = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\Ginetta_G61_Evo\data.acd")
+        if gin_acd.is_file():
+            self.assertEqual(ac_data._derive_acd_key("Ginetta_G61_Evo"), b"194-196-57-40-222-190-19-112")
+            unpacked = ac_data.unpack_acd(gin_acd)
+            self.assertIn("digital_instruments.ini", unpacked)
+
+    def test_dual_display_clone_and_zip_ginetta_stockcar_sandbox(self):
+        import shutil
+        import zipfile
+        ams2_real = Path(r"D:\SteamLibrary\steamapps\common\Automobilista 2")
+        cup_dir = ams2_real / "Vehicles" / "porsche_992_cup"
+        cup_mod = ams2_real / "UserData" / "Mods" / "Porsche_992_Cup"
+        if not (ams2_real.is_dir() and cup_dir.is_dir() and cup_mod.is_dir()):
+            self.skipTest("AMS 2 Porsche_992_Cup mod not present on host")
+
+        def make_clone_sandbox(root: Path):
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "AMS2AVX.exe").write_bytes(b"")
+            dst_car = root / "Vehicles" / "porsche_992_cup"
+            dst_car.mkdir(parents=True, exist_ok=True)
+            keep_exts = {".crd", ".vhf", ".bml", ".bin", ".meb", ".mtx", ".sdf", ".cdf", ".vdfm", ".rcf", ".xml", ".cfg", ".cdp", ".cdv", ".cgp", ".vdp"}
+            for p in cup_dir.rglob("*"):
+                if p.is_file() and p.suffix.lower() in keep_exts:
+                    rel = p.relative_to(cup_dir)
+                    (dst_car / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(p, dst_car / rel)
+            shutil.copytree(cup_mod, root / "UserData" / "Mods" / "Porsche_992_Cup", dirs_exist_ok=True)
+
+        gin_kn5 = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\Ginetta_G61_Evo\gineta_g61.kn5")
+        if gin_kn5.is_file():
+            with tempfile.TemporaryDirectory() as td:
+                sb = Path(td) / "ams2"
+                make_clone_sandbox(sb)
+                rep = mod_swap.swap_mod_3d(
+                    sb, gin_kn5, target_mode="clone",
+                    car_crd_rel="Vehicles/porsche_992_cup/porsche_992_cup.crd",
+                    clone_name="gineta_sb_test", clone_display="Ginetta Sandbox",
+                    max_tex_dim=256,
+                    import_all_skins=False, generate_lods=False, log=lambda *_: None,
+                )
+                car_out = Path(rep["out_dir"])
+                cb = cockpit.CockpitBin((car_out / "gineta_sb_test_Cockpit.bin").read_bytes())
+                self.assertEqual(cb.get_string(cockpit.F_DISPLAY), "display_gineta_sb_test")
+                self.assertTrue((car_out / "motecdisplay.bin").is_file())
+                self.assertTrue((sb / "GUI" / "display_gineta_sb_test.bgui").is_file())
+                self.assertTrue((sb / "GUI" / "display_gineta_sb_test.dds").is_file())
+                # Dual displays: SWDISPLAY + RPMLED_0..4 on steeringwheel_cpit AND RACELOGIC on display_cpit
+                sw_meb = meb_read.parse((car_out / "kn5_gineta_g61_steeringwheel_cpit.meb").read_bytes(), "sw.meb")
+                self.assertTrue(any(ib.material.lower().endswith("_lcd.mtx") for ib in sw_meb.ibufs))
+                self.assertTrue(any(ib.material.lower().endswith("_lcd_light.mtx") for ib in sw_meb.ibufs))
+                disp_meb = meb_read.parse((car_out / "kn5_gineta_g61_display_cpit.meb").read_bytes(), "disp.meb")
+                self.assertTrue(any(ib.material.lower().endswith("_lcd.mtx") for ib in disp_meb.ibufs))
+                # export_clone_zip includes GUI custom HUD files & uninstall_clone cleans them up
+                zip_out = Path(td) / "gineta_sb_test.zip"
+                mod_swap.export_clone_zip("gineta_sb_test", zip_out, sb, log=lambda *_: None)
+                with zipfile.ZipFile(zip_out) as zf:
+                    names = {n.replace("\\", "/").lower() for n in zf.namelist()}
+                self.assertIn("gui/display_gineta_sb_test.bgui", names)
+                self.assertIn("gui/display_gineta_sb_test.dds", names)
+                self.assertIn("vehicles/gineta_sb_test/motecdisplay.bin", names)
+                mod_swap.uninstall_clone("gineta_sb_test", sb, log=lambda *_: None)
+                self.assertFalse((sb / "GUI" / "display_gineta_sb_test.bgui").exists())
+
+        sc_ac_dir = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\stockcar_corolla_2026")
+        sc_kn5 = sc_ac_dir / "stockcar2025.kn5"
+        if not sc_kn5.is_file():
+            sc_kn5 = Path(r"C:\Users\Usuario\Desktop\analizar\kn5 desencriptados\stockcar2025_decrypted.kn5")
+        if sc_kn5.is_file():
+            with tempfile.TemporaryDirectory() as td:
+                sb = Path(td) / "ams2"
+                make_clone_sandbox(sb)
+                rep = mod_swap.swap_mod_3d(
+                    sb, sc_kn5, ac_dir=(sc_ac_dir if sc_ac_dir.is_dir() else None),
+                    target_mode="clone",
+                    car_crd_rel="Vehicles/porsche_992_cup/porsche_992_cup.crd",
+                    clone_name="stock_sb_test", clone_display="Stock Car Sandbox",
+                    max_tex_dim=256,
+                    import_all_skins=False, generate_lods=False, log=lambda *_: None,
+                )
+                car_out = Path(rep["out_dir"])
+                cb = cockpit.CockpitBin((car_out / "stock_sb_test_Cockpit.bin").read_bytes())
+                self.assertEqual(cb.get_string(cockpit.F_DISPLAY), "display_stock_sb_test")
+                self.assertTrue((sb / "GUI" / "display_stock_sb_test.bgui").is_file())
+                self.assertTrue((sb / "GUI" / "display_stock_sb_test.dds").is_file())
+                # Dual displays across distinct UV bands + MIRRORFT uses dedicated mirror.mtx
+                sw_meb = meb_read.parse(next(car_out.glob("*steeringwheel_cpit*.meb")).read_bytes(), "sw.meb")
+                disp_meb = meb_read.parse(next(car_out.glob("*_display_cpit*.meb")).read_bytes(), "disp.meb")
+                int_mebs = [meb_read.parse(p.read_bytes(), p.name) for p in sorted(car_out.glob("*_interior_cpit*.meb"))]
+                sw_lcd_idx = next(i for i, ib in enumerate(sw_meb.ibufs) if ib.material.lower().endswith("_lcd.mtx"))
+                disp_lcd_idx = next(i for i, ib in enumerate(disp_meb.ibufs) if ib.material.lower().endswith("_lcd.mtx"))
+                sw_uvs = np.asarray(sw_meb.decoded(3, 0), dtype=np.float64)
+                disp_uvs = np.asarray(disp_meb.decoded(3, 0), dtype=np.float64)
+                sw_v = sw_uvs[np.asarray(sw_meb.ibufs[sw_lcd_idx].indices), 1]
+                disp_v = disp_uvs[np.asarray(disp_meb.ibufs[disp_lcd_idx].indices), 1]
+                self.assertLess(float(sw_v.max()), 0.45)
+                self.assertGreater(float(disp_v.min()), 0.44)
+                int_mats = [ib.material.lower() for im in int_mebs for ib in im.ibufs]
+                self.assertTrue(any(m.endswith("_mirror.mtx") for m in int_mats))
+                self.assertTrue(any("telaft" in m for m in int_mats))
 
 
 if __name__ == "__main__":

@@ -12,15 +12,16 @@ explicitly via `--ac-dir`, this module extracts:
   - `analog_instruments.ini` -> gauge needle names (`ARROW_*`) and min/max angles
 """
 import re
+import struct
 from pathlib import Path
 
 
-def _parse_ini(path: Path) -> list:
-    """Parse AC INI file preserving repeated section names as [(section, {key: val}), ...]."""
+def _parse_ini_text(text: str) -> list:
+    """Parse AC INI text preserving repeated section names as [(section, {key: val}), ...]."""
     sections = []
     cur_sec = None
     cur_map = {}
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in (text or "").splitlines():
         # Strip inline `;` or `//` comments
         line = re.split(r";|//", raw, maxsplit=1)[0].strip()
         if not line:
@@ -38,13 +39,18 @@ def _parse_ini(path: Path) -> list:
     return sections
 
 
+def _parse_ini(path: Path) -> list:
+    """Parse AC INI file preserving repeated section names as [(section, {key: val}), ...]."""
+    return _parse_ini_text(path.read_text(encoding="utf-8", errors="replace"))
+
+
 def _floats(s: str):
     return [float(x) for x in re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", s or "")]
 
 
-def _parse_lut(path: Path) -> list:
+def _parse_lut_text(text: str) -> list:
     rows = []
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in (text or "").splitlines():
         line = raw.split(";")[0].strip()
         if "|" in line:
             a, b = line.split("|", 1)
@@ -55,8 +61,125 @@ def _parse_lut(path: Path) -> list:
     return rows
 
 
+def _parse_lut(path: Path) -> list:
+    return _parse_lut_text(path.read_text(encoding="utf-8", errors="replace"))
+
+
+def _derive_acd_key(folder_name: str) -> bytes:
+    """Derive standard Assetto Corsa 8-part `data.acd` key from lowercase car folder name."""
+    chars = [ord(c) for c in (folder_name or "").lower()]
+    if not chars:
+        return b"0-0-0-0-0-0-0-0"
+
+    def s32(x: int) -> int:
+        x &= 0xFFFFFFFF
+        return x - 0x100000000 if (x & 0x80000000) else x
+
+    def cdiv(a: int, b: int) -> int:
+        return int(a / b) if b else 0
+
+    def cmod(a: int, b: int) -> int:
+        return a - cdiv(a, b) * b if b else 0
+
+    p1 = sum(chars) & 0xFF
+    p2 = 0
+    for i in range(0, len(chars) - 1, 2):
+        p2 = s32(p2 * chars[i]) - chars[i + 1]
+    p2 &= 0xFF
+    p3 = 0
+    for i in range(1, len(chars) - 2, 3):
+        p3 = cdiv(s32(p3 * chars[i]), chars[i + 1] + 0x1B) - 0x1B - chars[i - 1]
+    p3 &= 0xFF
+    p4 = (0x1683 - sum(chars[1:])) & 0xFF
+    p5 = 0x42
+    for i in range(1, len(chars) - 4, 4):
+        p5 = s32(s32((chars[i] + 0xF) * p5) * (chars[i - 1] + 0xF)) + 0x16
+    p5 &= 0xFF
+    p6 = (0x65 - sum(chars[0:max(len(chars) - 2, 0):2])) & 0xFF
+    p7 = 0xAB
+    for i in range(0, len(chars) - 2, 2):
+        p7 = cmod(p7, chars[i])
+    p7 &= 0xFF
+    p8 = 0xAB
+    for i in range(0, len(chars) - 1):
+        p8 = cdiv(p8, chars[i]) + chars[i + 1]
+    p8 &= 0xFF
+    return f"{p1}-{p2}-{p3}-{p4}-{p5}-{p6}-{p7}-{p8}".encode("ascii")
+
+
+def unpack_acd(acd_path: Path, folder_hint: str = None) -> dict:
+    """Decrypt an Assetto Corsa `data.acd` archive in memory into `{filename_lower: text_str}`."""
+    ap = Path(acd_path)
+    if not ap.is_file():
+        return {}
+    raw = ap.read_bytes()
+    if len(raw) < 16:
+        return {}
+
+    candidates = []
+    if folder_hint:
+        candidates.append(folder_hint)
+    candidates.append(ap.parent.name)
+    for kp in ap.parent.glob("*.kn5"):
+        if kp.stem not in candidates:
+            candidates.append(kp.stem)
+
+    for cand in candidates:
+        key = _derive_acd_key(cand)
+        if not key:
+            continue
+        off = 8 if (len(raw) >= 8 and struct.unpack_from("<i", raw, 0)[0] == -1111) else 0
+        files = {}
+        ok = True
+        while off + 4 <= len(raw):
+            nlen, = struct.unpack_from("<I", raw, off)
+            off += 4
+            if nlen == 0 or nlen > 256 or off + nlen + 4 > len(raw):
+                ok = False
+                break
+            try:
+                fname = raw[off:off + nlen].decode("latin-1")
+            except Exception:
+                ok = False
+                break
+            off += nlen
+            flen, = struct.unpack_from("<I", raw, off)
+            off += 4
+            if off + flen * 4 > len(raw):
+                ok = False
+                break
+            ints = struct.unpack_from(f"<{flen}I", raw, off)
+            off += flen * 4
+            kl = len(key)
+            dec = bytes(((b - key[i % kl]) & 0xFF) for i, b in enumerate(ints))
+            files[fname.lower()] = dec.decode("utf-8", errors="replace")
+        if ok and files:
+            sample_txt = files.get("car.ini") or files.get("engine.ini") or next(iter(files.values()), "")
+            if "[" in sample_txt and "=" in sample_txt:
+                return files
+    return {}
+
+
+def _norm_rgb(vals, default=(255, 255, 255), brighten=False) -> tuple:
+    if not vals or len(vals) < 3:
+        return default
+    r, g, b = float(vals[0]), float(vals[1]), float(vals[2])
+    mx = max(r, g, b)
+    if 0.0 < mx <= 1.0:
+        r, g, b = r * 255.0, g * 255.0, b * 255.0
+        mx = max(r, g, b)
+    if brighten and 0.0 < mx < 210.0:
+        scale = 255.0 / mx
+        r, g, b = r * scale, g * scale, b * scale
+    return (
+        int(min(max(round(r), 0), 255)),
+        int(min(max(round(g), 0), 255)),
+        int(min(max(round(b), 0), 255)),
+    )
+
+
 def load_ac_data(car_dir) -> dict:
-    """Inspect `car_dir` (and `car_dir/data`) for AC INI files. Returns structured dict."""
+    """Inspect `car_dir` (`car_dir/data` or packed `car_dir/data.acd`) for AC INI files."""
     base = Path(car_dir)
     if base.is_file():
         base = base.parent
@@ -71,6 +194,7 @@ def load_ac_data(car_dir) -> dict:
         "analog_specs": {},   # gauge kind -> {'min_val', 'max_val', 'step', 'zero', 'sweep_deg', 'object_name'}
         "analog_led_series": [],  # [{'prefix', 'start_idx', 'end_idx', 'kind'}]
         "digital": {
+            "items": [],
             "display_parents": [],
             "rpm_graph_parents": [],
             "rpm_leds": [],
@@ -81,20 +205,34 @@ def load_ac_data(car_dir) -> dict:
         },
         "specs": {},         # extracted mass, wheelbase, tracks, tyres, gears, torque_curve, eye_ac
     }
-    if not data_dir.is_dir():
+    if not base.is_dir():
         return out
 
-    def find_ini(name):
-        for cand in (data_dir / name, base / name):
-            if cand.is_file():
-                out["found_files"].append(cand.name)
-                return cand
+    acd_archive = {}
+    acd_path = base / "data.acd"
+    if acd_path.is_file():
+        acd_archive = unpack_acd(acd_path, folder_hint=base.name)
+
+    def read_text_asset(name: str) -> str | None:
+        if data_dir.is_dir():
+            for cand in (data_dir / name, base / name):
+                if cand.is_file():
+                    out["found_files"].append(cand.name)
+                    return cand.read_text(encoding="utf-8", errors="replace")
+        nl = name.lower()
+        if nl in acd_archive:
+            out["found_files"].append(f"data.acd:{name}")
+            return acd_archive[nl]
         return None
 
+    def read_ini_sections(name: str) -> list:
+        txt = read_text_asset(name)
+        return _parse_ini_text(txt) if txt is not None else []
+
     # 1. lights.ini
-    lp = find_ini("lights.ini")
-    if lp:
-        for sec, kv in _parse_ini(lp):
+    l_secs = read_ini_sections("lights.ini")
+    if l_secs:
+        for sec, kv in l_secs:
             name = kv.get("NAME", "").strip()
             if not name:
                 continue
@@ -116,9 +254,9 @@ def load_ac_data(car_dir) -> dict:
             out["lights"][name.lower()] = role
 
     # 2. lods.ini
-    ldp = find_ini("lods.ini")
-    if ldp:
-        for sec, kv in _parse_ini(ldp):
+    ld_secs = read_ini_sections("lods.ini")
+    if ld_secs:
+        for sec, kv in ld_secs:
             if sec.startswith("LOD_") and kv.get("FILE"):
                 f = base / kv["FILE"]
                 if f.is_file():
@@ -129,9 +267,9 @@ def load_ac_data(car_dir) -> dict:
                     })
 
     # 3. car.ini
-    cp = find_ini("car.ini")
-    if cp:
-        for sec, kv in _parse_ini(cp):
+    c_secs = read_ini_sections("car.ini")
+    if c_secs:
+        for sec, kv in c_secs:
             if sec == "BASIC":
                 if "TOTALMASS" in kv:
                     out["specs"]["mass_kg"] = float(_floats(kv["TOTALMASS"])[0])
@@ -148,9 +286,9 @@ def load_ac_data(car_dir) -> dict:
                         out["specs"]["steer_lock_deg"] = v[0]
 
     # 4. suspensions.ini
-    sp = find_ini("suspensions.ini")
-    if sp:
-        for sec, kv in _parse_ini(sp):
+    s_secs = read_ini_sections("suspensions.ini")
+    if s_secs:
+        for sec, kv in s_secs:
             if sec == "BASIC":
                 if "WHEELBASE" in kv:
                     out["specs"]["wheelbase_m"] = float(_floats(kv["WHEELBASE"])[0])
@@ -163,9 +301,9 @@ def load_ac_data(car_dir) -> dict:
                 out["specs"]["track_rear_m"] = float(_floats(kv["TRACK"])[0])
 
     # 5. tyres.ini
-    tp = find_ini("tyres.ini")
-    if tp:
-        for sec, kv in _parse_ini(tp):
+    t_secs = read_ini_sections("tyres.ini")
+    if t_secs:
+        for sec, kv in t_secs:
             if sec in ("FRONT", "FRONT_0") and "WIDTH" in kv and "RADIUS" in kv:
                 out["specs"]["tyre_front"] = {
                     "width_m": float(_floats(kv["WIDTH"])[0]),
@@ -180,15 +318,14 @@ def load_ac_data(car_dir) -> dict:
                 }
 
     # 6. engine.ini + power.lut
-    ep = find_ini("engine.ini")
-    if ep:
-        for sec, kv in _parse_ini(ep):
+    e_secs = read_ini_sections("engine.ini")
+    if e_secs:
+        for sec, kv in e_secs:
             if sec == "ENGINE_DATA" and "LIMITER" in kv:
                 out["specs"]["rev_limit"] = int(float(_floats(kv["LIMITER"])[0]))
-        lut = data_dir / "power.lut"
-        if lut.is_file():
-            out["found_files"].append("power.lut")
-            rows = _parse_lut(lut)
+        lut_txt = read_text_asset("power.lut")
+        if lut_txt:
+            rows = _parse_lut_text(lut_txt)
             if rows:
                 out["specs"]["torque_curve"] = rows
                 out["specs"]["torque_nm"] = round(max(r[1] for r in rows), 1)
@@ -196,10 +333,10 @@ def load_ac_data(car_dir) -> dict:
                 out["specs"]["power_kw"] = round(max(r[1] * r[0] * 0.0001047198 for r in rows), 1)
 
     # 7. drivetrain.ini
-    dp = find_ini("drivetrain.ini")
-    if dp:
+    d_secs = read_ini_sections("drivetrain.ini")
+    if d_secs:
         gears = []
-        for sec, kv in _parse_ini(dp):
+        for sec, kv in d_secs:
             if sec == "TRACTION" and "TYPE" in kv:
                 out["specs"]["drivetrain"] = kv["TYPE"].upper()
             elif sec == "GEARS":
@@ -215,8 +352,8 @@ def load_ac_data(car_dir) -> dict:
             out["specs"]["gears"] = gears
 
     # 8. analog_instruments.ini
-    ap = find_ini("analog_instruments.ini")
-    if ap:
+    a_secs = read_ini_sections("analog_instruments.ini")
+    if a_secs:
         def _analog_kind(sec_u: str) -> str:
             if "OIL" in sec_u and ("PRESS" in sec_u or "OILP" in sec_u):
                 return "OILP"
@@ -234,7 +371,7 @@ def load_ac_data(car_dir) -> dict:
                 return "SPEED"
             return "TACH"
 
-        for sec, kv in _parse_ini(ap):
+        for sec, kv in a_secs:
             sec_u = sec.upper()
             pref = kv.get("PREFIX", "").strip()
             if pref and ("LED_COUNT" in kv or "END_INDEX" in kv):
@@ -262,9 +399,14 @@ def load_ac_data(car_dir) -> dict:
             step_v = float(_floats(kv["STEP"])[0]) if kv.get("STEP") else None
             zero_v = float(_floats(kv["ZERO"])[0]) if kv.get("ZERO") else 0.0
             lut_pts = []
-            if kv.get("LUT") and "|" in kv["LUT"]:
-                for part in re.findall(r"([-+]?\d*\.?\d+)\s*=\s*([-+]?\d*\.?\d+)", kv["LUT"]):
-                    lut_pts.append((float(part[0]), float(part[1])))
+            if kv.get("LUT"):
+                if "|" in kv["LUT"]:
+                    for part in re.findall(r"([-+]?\d*\.?\d+)\s*=\s*([-+]?\d*\.?\d+)", kv["LUT"]):
+                        lut_pts.append((float(part[0]), float(part[1])))
+                else:
+                    ext_lut = read_text_asset(kv["LUT"].strip())
+                    if ext_lut:
+                        lut_pts = [(float(r[0]), float(r[1])) for r in _parse_lut_text(ext_lut)]
             if lut_pts:
                 lut_pts.sort(key=lambda t: t[0])
                 min_v = lut_pts[0][0]
@@ -294,19 +436,40 @@ def load_ac_data(car_dir) -> dict:
             out["analog_specs"].setdefault(kind, spec)
 
     # 9. digital_instruments.ini
-    dp_ini = find_ini("digital_instruments.ini")
-    if dp_ini:
+    di_secs = read_ini_sections("digital_instruments.ini")
+    if di_secs:
         dig = out["digital"]
         disp_seen = set()
         graph_seen = set()
         rpm_leds_raw = []
         warn_seen = set()
         rpm_lo_cands, rpm_hi_cands = [], []
-        for idx_s, (sec, kv) in enumerate(_parse_ini(dp_ini)):
+        for idx_s, (sec, kv) in enumerate(di_secs):
             su = sec.upper()
             if su.startswith("ITEM_"):
                 parent = kv.get("PARENT", "").strip()
                 typ = (kv.get("TYPE") or kv.get("TYPE_EXT") or "").strip().upper()
+                text_val = kv.get("TEXT", "").strip()
+                if not typ:
+                    pu = parent.upper()
+                    if text_val:
+                        typ = "PLACE_HOLDER"
+                    elif "OILT" in pu or "OIL_TEMP" in pu:
+                        typ = "OIL_TEMPERATURE"
+                    elif "OILP" in pu or "OIL_PRESS" in pu:
+                        typ = "OIL_PRESS"
+                    elif "WATER" in pu or "ENG_TEMP" in pu:
+                        typ = "WATER_TEMP"
+                    elif "FUEL" in pu:
+                        typ = "FUEL"
+                    elif "GEAR" in pu:
+                        typ = "GEAR"
+                    elif "SPEED" in pu:
+                        typ = "SPEED"
+                    elif "RPM" in pu:
+                        typ = "RPM"
+                    elif "LAP" in pu:
+                        typ = "LAPTIME"
                 if parent:
                     pl = parent.lower()
                     if "GRAPH" in typ or typ == "RPM_BAR":
@@ -317,17 +480,50 @@ def load_ac_data(car_dir) -> dict:
                         if pl not in disp_seen:
                             disp_seen.add(pl)
                             dig["display_parents"].append(parent)
-                if kv.get("RPM_MIN"):
-                    rpm_lo_cands.append(float(_floats(kv["RPM_MIN"])[0]))
-                if kv.get("RPM_MAX"):
-                    rpm_hi_cands.append(float(_floats(kv["RPM_MAX"])[0]))
+                pos_f = _floats(kv.get("POSITION", ""))
+                pos_xyz = (
+                    float(pos_f[0]) if len(pos_f) >= 1 else 0.0,
+                    float(pos_f[1]) if len(pos_f) >= 2 else 0.0,
+                    float(pos_f[2]) if len(pos_f) >= 3 else 0.0,
+                )
+                sz_f = _floats(kv.get("SIZE", ""))
+                w_f = _floats(kv.get("WIDTH", ""))
+                h_f = _floats(kv.get("HEIGHT", ""))
+                col_rgb = _norm_rgb(_floats(kv.get("COLOR", "")), default=(255, 255, 255))
+                tyre_f = _floats(kv.get("TYRE_NUMBER", ""))
+                r_min = float(_floats(kv["RPM_MIN"])[0]) if _floats(kv.get("RPM_MIN", "")) else 0.0
+                r_max = float(_floats(kv["RPM_MAX"])[0]) if _floats(kv.get("RPM_MAX", "")) else 0.0
+                if r_min > 0:
+                    rpm_lo_cands.append(r_min)
+                if r_max > 0:
+                    rpm_hi_cands.append(r_max)
+                dig["items"].append({
+                    "section": su,
+                    "parent": parent,
+                    "type": typ,
+                    "position": pos_xyz,
+                    "size": float(sz_f[0]) if sz_f else 0.014,
+                    "width": float(w_f[0]) if w_f else 0.0,
+                    "height": float(h_f[0]) if h_f else 0.0,
+                    "color": col_rgb,
+                    "align": (kv.get("ALIGN") or "CENTER").strip().upper(),
+                    "tyre_number": int(tyre_f[0]) if tyre_f else None,
+                    "text": text_val,
+                    "prefix": kv.get("PREFIX", ""),
+                    "postfix": kv.get("POSTFIX", ""),
+                    "units": (kv.get("UNITS") or "").strip().upper(),
+                    "font": (kv.get("FONT") or "").strip().lower(),
+                    "rpm_min": r_min,
+                    "rpm_max": r_max,
+                })
             elif su.startswith("LED_"):
                 obj = kv.get("OBJECT_NAME", "").strip()
                 if not obj:
                     continue
                 ol = obj.lower()
-                rpm_sw = float(_floats(kv["RPM_SWITCH"])[0]) if kv.get("RPM_SWITCH") else None
-                blink_sw = float(_floats(kv["BLINK_SWITCH"])[0]) if kv.get("BLINK_SWITCH") else None
+                rpm_sw = float(_floats(kv["RPM_SWITCH"])[0]) if _floats(kv.get("RPM_SWITCH", "")) else None
+                blink_sw = float(_floats(kv["BLINK_SWITCH"])[0]) if _floats(kv.get("BLINK_SWITCH", "")) else None
+                led_col = _norm_rgb(_floats(kv.get("EMISSIVE") or kv.get("COLOR") or ""), default=(0, 230, 0), brighten=True)
                 typ = (kv.get("TYPE") or "").strip().upper()
                 is_warn = any(k in ol or k in typ for k in ("limit", "pit", "slip", "fuel", "water", "temp", "abs", "tc", "flag", "warn", "oil"))
                 if is_warn or rpm_sw is None:
@@ -335,7 +531,7 @@ def load_ac_data(car_dir) -> dict:
                         warn_seen.add(ol)
                         dig["warn_leds"].append(obj)
                 else:
-                    rpm_leds_raw.append((rpm_sw, idx_s, {"name": obj, "rpm_switch": rpm_sw, "blink_switch": blink_sw}))
+                    rpm_leds_raw.append((rpm_sw, idx_s, {"name": obj, "rpm_switch": rpm_sw, "blink_switch": blink_sw, "color": led_col}))
                     rpm_lo_cands.append(rpm_sw)
                     if blink_sw and blink_sw < 25000.0:
                         rpm_hi_cands.append(blink_sw)
@@ -343,10 +539,11 @@ def load_ac_data(car_dir) -> dict:
                 pref = kv.get("PREFIX", "").strip()
                 if not pref:
                     continue
-                si = int(float(_floats(kv.get("START_INDEX", "0"))[0])) if kv.get("START_INDEX") else 0
-                ei = int(float(_floats(kv.get("END_INDEX", "0"))[0])) if kv.get("END_INDEX") else si
-                rs = float(_floats(kv["RPM_START"])[0]) if kv.get("RPM_START") else 0.0
-                re_v = float(_floats(kv["RPM_END"])[0]) if kv.get("RPM_END") else 0.0
+                si = int(float(_floats(kv.get("START_INDEX", "0"))[0])) if _floats(kv.get("START_INDEX", "")) else 0
+                ei = int(float(_floats(kv.get("END_INDEX", "0"))[0])) if _floats(kv.get("END_INDEX", "")) else si
+                rs = float(_floats(kv["RPM_START"])[0]) if _floats(kv.get("RPM_START", "")) else 0.0
+                re_v = float(_floats(kv["RPM_END"])[0]) if _floats(kv.get("RPM_END", "")) else 0.0
+                ser_col = _norm_rgb(_floats(kv.get("COLOR") or kv.get("EMISSIVE") or ""), default=(0, 0, 0), brighten=True)
                 if rs > 0:
                     rpm_lo_cands.append(rs)
                 if re_v > 0:
@@ -357,6 +554,7 @@ def load_ac_data(car_dir) -> dict:
                     "end_idx": ei,
                     "rpm_start": rs,
                     "rpm_end": re_v,
+                    "color": ser_col if any(c > 0 for c in ser_col) else None,
                     "names": [f"{pref}{i}" for i in range(si, ei + 1)],
                 })
         rpm_leds_raw.sort(key=lambda t: (t[0], t[1]))

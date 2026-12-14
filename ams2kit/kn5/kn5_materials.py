@@ -346,6 +346,7 @@ def convert_materials(
     pre = stem_prefix if stem_prefix else "generic_"
     lcd_mtx = f"vehicles\\{car_key}\\{pre}lcd.mtx"
     lcd_light_mtx = f"vehicles\\{car_key}\\{pre}lcd_light.mtx"
+    mirror_mtx = f"vehicles\\{car_key}\\{pre}mirror.mtx"
     has_any_disp = bool(plan.by_role.get("DISPLAY_CPIT")) or any(
         classify_display_node(kn5, a.node_idx)
         for a in plan.by_role.get("STEERINGWHEEL_CPIT", [])
@@ -361,6 +362,10 @@ def convert_materials(
                 f"{pre}lcd_light".upper(), "hud_solid", {},
                 params={"emissionStrength": 0.25, "globalSelfIlluminationFactor": 0.45},
             ).encode("utf-8")
+    if getattr(plan, "mirror_nodes", None) and mirror_mtx not in mtx_files:
+        mtx_files[mirror_mtx] = ams_mats.build_mtx_xml(
+            f"{pre}mirror".upper(), "mirror", {}, cull="EBFCT_NONE",
+        ).encode("utf-8")
 
     # Convert materials for any extra AC LOD .kn5 files (reusing LODA materials/textures when identical)
     extra_lod_mats = {}
@@ -555,4 +560,5 @@ def convert_materials(
         "flares_mtx": flares_mtx,
         "lcd_mtx": lcd_mtx,
         "lcd_light_mtx": lcd_light_mtx,
+        "mirror_mtx": mirror_mtx,
     }
