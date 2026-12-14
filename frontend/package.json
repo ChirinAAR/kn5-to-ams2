@@ -1,0 +1,21 @@
+{
+  "name": "ams2kit-ui",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.10",
+    "vite": "^8.3.5"
+  },
+  "dependencies": {
+    "chart.js": "^4.6.1",
+    "chartjs-plugin-dragdata": "^2.3.1",
+    "marked": "^14.1.4",
+    "vue": "^3.5.44",
+    "vue-chartjs": "^5.3.4"
+  }
+}
