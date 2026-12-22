@@ -69,6 +69,47 @@ def plain_rcf(rcf_text, car_key, display_name, colours):
     return re.sub(r'<NAME LIVERY="(\d+)" NAME="[^"]*"\s*/>', name, text)
 
 
+def build_overrides_xml(
+    car_key: str,
+    liveries: list,
+    *,
+    has_carbon_layer: bool = False,
+    extra_slots: list | None = None,
+) -> str:
+    """Build AMS 2 `Vehicles\\Textures\\CustomLiveries\\Overrides\\<car_key>\\<car_key>.xml`.
+
+    Matches verified vanilla `<USER_OVERRIDES>` format (`alpine_a424.xml`) and supports
+    mixed paint + exposed carbon (`BODY` + `CARBON` / `SPEC` / `FRESNEL` texture slots).
+    """
+    ck = car_key.lower()
+    lines = ['<?xml version="1.0" encoding="utf-8" ?>', '<USER_OVERRIDES>', '']
+    for idx, liv in enumerate(liveries or []):
+        lid = int(liv.get("id", 51 + idx))
+        name = str(liv.get("name") or f"Livery #{idx + 1:02d}").replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+        base_liv = str(liv.get("base_livery") or "Default").replace("&", "&amp;").replace('"', "&quot;")
+        lines.append(f'    <LIVERY_OVERRIDE LIVERY="{lid}" NAME="{name}" BASELIVERY="{base_liv}">')
+        if liv.get("preview_rel"):
+            lines.append(f'        <PREVIEWIMAGE PATH="{liv["preview_rel"]}" />')
+        body_path = liv.get("body_rel") or ""
+        if not body_path and liv.get("replaces"):
+            body_path = liv["replaces"][0][1]
+        if body_path:
+            lines.append(f'        <TEXTURE NAME="BODY" PATH="{body_path}" />')
+        if has_carbon_layer and liv.get("carbon_rel"):
+            lines.append(f'        <TEXTURE NAME="CARBON" PATH="{liv["carbon_rel"]}" />')
+        if liv.get("spec_rel"):
+            lines.append(f'        <TEXTURE NAME="SPEC" PATH="{liv["spec_rel"]}" />')
+        if liv.get("fresnel_rel"):
+            lines.append(f'        <TEXTURE NAME="FRESNEL" PATH="{liv["fresnel_rel"]}" />')
+        for slot_name, slot_path in (extra_slots or []):
+            lines.append(f'        <TEXTURE NAME="{slot_name}" PATH="{slot_path}" />')
+        lines.append('    </LIVERY_OVERRIDE>')
+        lines.append('')
+    lines.append('</USER_OVERRIDES>')
+    lines.append('')
+    return "\n".join(lines)
+
+
 def solid_dds(hexc, size=64):
     """Uncompressed A8R8G8B8 DDS of one colour with a full mip chain."""
     h = hexc.lstrip("#")

@@ -86,6 +86,18 @@ class Kn5Material:
         v = self.props.get(name)
         return tuple(float(x) for x in v[2]) if v is not None else tuple(default)
 
+    @property
+    def alpha_blend_mode(self) -> int:
+        return int(self.blend_mode)
+
+    @property
+    def ks_alpha_ref(self) -> float:
+        return self.prop1("ksAlphaRef", 0.5)
+
+    @property
+    def is_strictly_opaque(self) -> bool:
+        return int(self.blend_mode) == 0 and int(self.alpha_tested) == 0
+
 
 @dataclass
 class Kn5Node:
@@ -156,10 +168,11 @@ class Kn5File:
         return [n for n in self.nodes if n.node_class in cls and n.num_tris > 0]
 
     def find_dummy(self, *names_upper):
-        want = {s.upper() for s in names_upper}
-        for n in self.nodes:
-            if n.node_class == 1 and n.name.upper() in want:
-                return n
+        for target in names_upper:
+            tu = target.upper()
+            for n in self.nodes:
+                if n.node_class == 1 and n.name.upper() == tu:
+                    return n
         return None
 
     def world_positions(self, node: Kn5Node) -> np.ndarray:
@@ -496,14 +509,238 @@ def parse_kn5(path, *, allow_encrypted: bool = False, load_textures: bool = True
     return kf
 
 
+def _recompute_world_matrices(nodes: list):
+    """Recompute world_matrix for every node in parent-before-child order."""
+    id4 = np.eye(4, dtype=np.float64)
+    for n in nodes:
+        if n.parent is None:
+            if n.node_class == 1:
+                n.world_matrix = n.local_matrix.copy()
+            else:
+                n.world_matrix = id4.copy()
+        else:
+            pw = nodes[n.parent].world_matrix
+            if n.node_class == 1:
+                n.world_matrix = n.local_matrix @ pw
+            else:
+                n.world_matrix = pw.copy()
+
+
+def apply_model_replacements(kn5: Kn5File, ac_data: dict | None, log=None) -> dict:
+    """Apply CSP `[MODEL_REPLACEMENT_*]` `HIDE` and `INSERT` rules to an in-memory `Kn5File`."""
+    import fnmatch
+
+    csp = (ac_data or {}).get("csp") or {}
+    reps = csp.get("model_replacements") or []
+    summary = {"hidden": 0, "inserted_files": [], "inserted_nodes": 0}
+    if not reps or not kn5.nodes:
+        return summary
+
+    car_dir = Path((ac_data or {}).get("car_dir") or kn5.path.parent)
+    kn5_name_l = kn5.path.name.lower()
+    kn5_stem_l = kn5.path.stem.lower()
+
+    def _hide_subtree(idx: int):
+        nd = kn5.nodes[idx]
+        if nd.active or nd.is_visible:
+            summary["hidden"] += 1
+        nd.active = False
+        nd.is_visible = False
+        for ch in nd.children:
+            _hide_subtree(ch)
+
+    for rep in reps:
+        fpat = (rep.get("file") or "").strip().lower()
+        if fpat and fpat != "*" and fpat != kn5_name_l and Path(fpat).stem != kn5_stem_l:
+            if not fnmatch.fnmatch(kn5_name_l, fpat):
+                continue
+
+        # 1. HIDE nodes (case-insensitive exact or glob)
+        for pat in rep.get("hide") or []:
+            pl = pat.strip().lower()
+            if not pl:
+                continue
+            for n in kn5.nodes:
+                nl = n.name.lower()
+                if nl == pl or ("*" in pl or "?" in pl) and fnmatch.fnmatch(nl, pl):
+                    _hide_subtree(n.index)
+
+        # 2. INSERT external .kn5 subtree
+        ins_name = (rep.get("insert") or "").strip()
+        if not ins_name:
+            continue
+        ins_path = None
+        for cand in (
+            car_dir / ins_name,
+            car_dir / "extension" / ins_name,
+            kn5.path.parent / ins_name,
+        ):
+            if cand.is_file():
+                ins_path = cand
+                break
+        if ins_path is None:
+            continue
+        try:
+            ins_kf = parse_kn5(ins_path, allow_encrypted=False, load_textures=True)
+        except Exception as exc:
+            if log:
+                log(f"aviso: CSP INSERT '{ins_name}' omitido ({exc})")
+            continue
+
+        # Merge textures & remap materials
+        for tex in ins_kf.textures:
+            if tex.name.lower() not in kn5.textures_by_name:
+                kn5.textures.append(tex)
+                kn5.textures_by_name[tex.name.lower()] = tex
+        mat_remap = {}
+        for mi, mat in enumerate(ins_kf.materials):
+            new_mi = len(kn5.materials)
+            mat.index = new_mi
+            kn5.materials.append(mat)
+            mat_remap[mi] = new_mi
+
+        # Find target parent dummy (INSERT_IN) or root
+        parent_idx = 0
+        ins_in = (rep.get("insert_in") or "").strip()
+        if ins_in:
+            target = kn5.find_dummy(ins_in.upper())
+            if target is None:
+                target = next((n for n in kn5.nodes if n.name.lower() == ins_in.lower()), None)
+            if target is not None:
+                parent_idx = target.index
+
+        # Build wrapper dummy if OFFSET/SCALE given
+        off = rep.get("offset") or (0.0, 0.0, 0.0)
+        scl = rep.get("scale", 1.0)
+        if isinstance(scl, (int, float)):
+            scl3 = (float(scl), float(scl), float(scl))
+        else:
+            scl3 = (float(scl[0]), float(scl[1]), float(scl[2]))
+        has_xform = any(abs(float(x)) > 1e-6 for x in off) or any(abs(s - 1.0) > 1e-6 for s in scl3)
+        attach_idx = parent_idx
+        if has_xform:
+            w_idx = len(kn5.nodes)
+            w_mat = np.eye(4, dtype=np.float64)
+            w_mat[0, 0], w_mat[1, 1], w_mat[2, 2] = scl3
+            w_mat[3, :3] = [float(off[0]), float(off[1]), float(off[2])]
+            wrapper = Kn5Node(
+                index=w_idx, parent=parent_idx, depth=kn5.nodes[parent_idx].depth + 1,
+                node_class=1, name=f"CSP_INSERT_{ins_kf.path.stem}", active=True,
+                local_matrix=w_mat,
+            )
+            kn5.nodes.append(wrapper)
+            kn5.nodes[parent_idx].children.append(w_idx)
+            attach_idx = w_idx
+
+        # Clone nodes from ins_kf (skipping ins_kf root dummy index 0)
+        if ins_kf.nodes:
+            idx_map = {}
+            start_children = ins_kf.nodes[0].children if len(ins_kf.nodes) > 1 else [0]
+            queue = [(c, attach_idx) for c in start_children]
+            while queue:
+                src_i, dst_par = queue.pop(0)
+                sn = ins_kf.nodes[src_i]
+                new_i = len(kn5.nodes)
+                idx_map[src_i] = new_i
+                cloned = Kn5Node(
+                    index=new_i, parent=dst_par, depth=kn5.nodes[dst_par].depth + 1,
+                    node_class=sn.node_class, name=sn.name, active=sn.active,
+                    children=[], local_matrix=sn.local_matrix.copy(), world_matrix=sn.world_matrix.copy(),
+                    cast_shadows=sn.cast_shadows, is_visible=sn.is_visible,
+                    is_transparent=sn.is_transparent, is_renderable=sn.is_renderable,
+                    mat_id=mat_remap.get(sn.mat_id, sn.mat_id), layer=sn.layer,
+                    lod_in=sn.lod_in, lod_out=sn.lod_out, bsphere=sn.bsphere,
+                    bones=list(sn.bones),
+                    pos=sn.pos.copy() if sn.pos is not None else None,
+                    nrm=sn.nrm.copy() if sn.nrm is not None else None,
+                    uv=sn.uv.copy() if sn.uv is not None else None,
+                    tan=sn.tan.copy() if sn.tan is not None else None,
+                    indices=sn.indices.copy() if sn.indices is not None else None,
+                )
+                kn5.nodes.append(cloned)
+                kn5.nodes[dst_par].children.append(new_i)
+                summary["inserted_nodes"] += 1
+                for ch in sn.children:
+                    queue.append((ch, new_i))
+        summary["inserted_files"].append(ins_path.name)
+
+    if summary["inserted_nodes"] > 0:
+        _recompute_world_matrices(kn5.nodes)
+    return summary
+
+
+def resolve_material_csp_overrides(kn5: Kn5File, ac_data: dict | None) -> dict:
+    """Resolve CSP `[SHADER_REPLACEMENT_*]` and `[MATERIAL_ADJUSTMENT_*]` rules per `mat_id`."""
+    import fnmatch
+
+    csp = (ac_data or {}).get("csp") or {}
+    sreps = csp.get("shader_replacements") or []
+    madjs = csp.get("material_adjustments") or []
+    if not sreps and not madjs:
+        return {}
+
+    mat_nodes = {}
+    for n in kn5.mesh_nodes(include_skinned=True):
+        mat_nodes.setdefault(n.mat_id, []).append(n.name.lower())
+
+    def _matches(rule_names: list[str], candidate: str) -> bool:
+        cl = candidate.lower()
+        for pat in rule_names:
+            pl = pat.strip().lower()
+            if not pl:
+                continue
+            if cl == pl or (("*" in pl or "?" in pl) and fnmatch.fnmatch(cl, pl)):
+                return True
+        return False
+
+    out = {}
+    for mid, mat in enumerate(kn5.materials):
+        ov = {"shader": "", "props": {}, "textures": {}, "double_sided": None, "cull_mode": None, "blend_mode": None, "alpha_tested": None}
+        matched = False
+        nnames = mat_nodes.get(mid, [])
+        for rec in sreps:
+            r_mats = rec.get("materials") or []
+            r_meshes = rec.get("meshes") or []
+            hit = (r_mats and _matches(r_mats, mat.name)) or (r_meshes and any(_matches(r_meshes, nn) for nn in nnames))
+            if not hit:
+                continue
+            matched = True
+            if rec.get("shader"):
+                ov["shader"] = rec["shader"]
+            ov["props"].update(rec.get("props") or {})
+            ov["textures"].update(rec.get("textures") or {})
+            if rec.get("double_sided") is not None:
+                ov["double_sided"] = rec["double_sided"]
+            if rec.get("cull_mode"):
+                ov["cull_mode"] = rec["cull_mode"]
+            if rec.get("blend_mode") is not None:
+                ov["blend_mode"] = rec["blend_mode"]
+            if rec.get("alpha_tested") is not None:
+                ov["alpha_tested"] = rec["alpha_tested"]
+        for rec in madjs:
+            r_mats = rec.get("materials") or []
+            r_meshes = rec.get("meshes") or []
+            hit = (r_mats and _matches(r_mats, mat.name)) or (r_meshes and any(_matches(r_meshes, nn) for nn in nnames))
+            if not hit:
+                continue
+            matched = True
+            ov["props"].update(rec.get("props") or {})
+        if matched:
+            out[mid] = ov
+    return out
+
+
 def inspect_kn5(path, ac_dir=None) -> dict:
     """Fast diagnostic summary of a `.kn5` file (safe to run even on encrypted files)."""
     from . import ac_data as ac_mod, kn5_classify
 
-    p = Path(path)
-    kf = parse_kn5(p, allow_encrypted=True, load_textures=False)
-    ac_root = Path(ac_dir) if ac_dir else p.parent
+    p_orig = Path(path)
+    ac_root = Path(ac_dir) if ac_dir else p_orig.parent
     acd = ac_mod.load_ac_data(ac_root)
+    p, lod_redirected = ac_mod.resolve_primary_kn5(p_orig, ac_root, ac_data=acd)
+    kf = parse_kn5(p, allow_encrypted=True, load_textures=False)
+    if not kf.encryption["encrypted"]:
+        apply_model_replacements(kf, acd)
     skins = ac_mod.list_ac_skins(ac_root, [t.name for t in kf.textures])
     ac_lods = ac_mod.discover_ac_lod_kn5s(p, ac_root, ac_data=acd)
     meshes = kf.mesh_nodes()
@@ -516,6 +753,8 @@ def inspect_kn5(path, ac_dir=None) -> dict:
 
     out = {
         "file": str(p),
+        "requested_file": str(p_orig),
+        "lod_redirected": lod_redirected,
         "name": p.stem,
         "size_mb": round(p.stat().st_size / 1e6, 2),
         "version": kf.version,
@@ -534,6 +773,13 @@ def inspect_kn5(path, ac_dir=None) -> dict:
         "ac_data_found": acd.get("found_files", []),
         "ac_lods": ac_lods,
         "skins": skins,
+        "csp_summary": {
+            "model_replacements": len((acd.get("csp") or {}).get("model_replacements", [])),
+            "shader_replacements": len((acd.get("csp") or {}).get("shader_replacements", [])),
+            "material_adjustments": len((acd.get("csp") or {}).get("material_adjustments", [])),
+            "emissives": len((acd.get("csp") or {}).get("emissives", [])),
+            "displays": len((acd.get("csp") or {}).get("displays", [])),
+        },
     }
     if not kf.encryption["encrypted"]:
         plan = kn5_classify.classify_kn5(kf, ac_data=acd)

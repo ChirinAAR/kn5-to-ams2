@@ -12,6 +12,16 @@ import sys
 from . import kn5_build, kn5_read, mod_swap
 
 
+def _load_hud_overrides(raw_val):
+    if not raw_val:
+        return None
+    from pathlib import Path
+    p = Path(raw_val)
+    if p.is_file():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(raw_val)
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="kn5_to_ams2", description="Direct Assetto Corsa .kn5 -> Automobilista 2 Mod 3D Swapper (no Blender required)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -27,6 +37,7 @@ def main(argv=None):
     p_swap.add_argument("--no-align-wheels", action="store_true", help="Do not adjust wheel positions in .sdfbin/.vdfm")
     p_swap.add_argument("--kn5-tyres", action="store_true", help="Use KN5 tyre meshes instead of keeping mod's skinned tyres")
     p_swap.add_argument("--no-lods", action="store_true", help="Skip LODB/LODC generation")
+    p_swap.add_argument("--hud-overrides", default=None, help="JSON string or path mapping display/mirror node names to MOTEC|MIRROR_L|MIRROR_C|MIRROR_R|STATIC")
 
     p_ins = sub.add_parser("inspect", help="Inspect a .kn5 file (encryption, nodes, shaders, dimensions, light classification)")
     p_ins.add_argument("kn5", help="Path to .kn5 file")
@@ -42,6 +53,14 @@ def main(argv=None):
     p_conv.add_argument("--bake-detail", action="store_true", help="Bake AC txDetail into bodywork diffuse")
     p_conv.add_argument("--no-lods", action="store_true", help="Skip LODB/LODC/LODD generation")
     p_conv.add_argument("--encrypt-pos", action="store_true", help="XOR-encrypt MEB POSITION0 stream (format 20)")
+    p_conv.add_argument("--hud-overrides", default=None, help="JSON string or path mapping display/mirror node names to MOTEC|MIRROR_L|MIRROR_C|MIRROR_R|STATIC")
+
+    p_vcl = sub.add_parser("clone-vanilla", help="Clone a vanilla AMS 2 car into an editable standalone mod without replacing 3D or physics")
+    p_vcl.add_argument("vanilla_car", help="Vanilla car key (e.g. ARC_Camaro or Porsche_992_GT3R)")
+    p_vcl.add_argument("--game-dir", default=None, help="Path to Automobilista 2 folder (auto-detected if omitted)")
+    p_vcl.add_argument("--name", default="", help="Internal mod/car ID (default: <car>_mod)")
+    p_vcl.add_argument("--display", default="", help="Visible name in the AMS 2 menu (default: '<Car> (Mod)')")
+    p_vcl.add_argument("--cls", default="", help="Optional vehicle class override")
 
     p_imp = sub.add_parser("import", help="Import .kn5 directly into an existing ams2kit project (zero Blender)")
     p_imp.add_argument("project", help="Path to ams2kit project folder (with car.toml)")
@@ -54,6 +73,7 @@ def main(argv=None):
         rep = mod_swap.swap_mod_3d(
             args.mod_dir, args.kn5, out_dir=args.out,
             car_crd_rel=args.car, ac_dir=args.ac_dir, skin_dir=args.skin or None,
+            hud_overrides=_load_hud_overrides(args.hud_overrides),
             max_tex_dim=args.max_tex,
             keep_mod_tyres=not args.kn5_tyres,
             align_wheels=not args.no_align_wheels,
@@ -69,9 +89,11 @@ def main(argv=None):
         return 0 if not res["encrypted"] else 2
 
     if args.cmd == "convert":
+        hud_ov = _load_hud_overrides(args.hud_overrides)
         rep = kn5_build.convert_standalone(
             args.kn5, args.out_dir,
             car_name=args.name, ac_dir=args.ac_dir,
+            overrides={"hud_overrides": hud_ov} if hud_ov else None,
             compressed_dds=not args.uncompressed,
             max_tex_dim=args.max_tex,
             bake_detail=args.bake_detail,
@@ -80,6 +102,19 @@ def main(argv=None):
             log=print,
         )
         print(json.dumps({k: v for k, v in rep.items() if k != "mebs"}, indent=2))
+        return 0
+
+    if args.cmd == "clone-vanilla":
+        from . import vanilla_clone
+        rep = vanilla_clone.clone_vanilla_car(
+            args.game_dir,
+            args.vanilla_car,
+            clone_name=args.name,
+            clone_display=args.display,
+            clone_class=args.cls,
+            log=print,
+        )
+        print(json.dumps(rep, indent=2))
         return 0
 
     if args.cmd == "import":

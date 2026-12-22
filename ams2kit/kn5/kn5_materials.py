@@ -11,7 +11,7 @@ import re
 
 from .. import materials as ams_mats, textures as ams_tex
 from .kn5_classify import ClassificationPlan, classify_display_node
-from .kn5_read import Kn5File
+from .kn5_read import Kn5File, resolve_material_csp_overrides
 
 
 def _slug(s: str, max_len: int = 32) -> str:
@@ -30,6 +30,7 @@ def convert_materials(
     skin_dir=None,
     all_skins: list | None = None,
     extra_lods: list | None = None,
+    ac_data: dict | None = None,
     stem_prefix: str = "",
     log=print,
 ) -> dict:
@@ -43,14 +44,19 @@ def convert_materials(
     used_mids = sorted({a.mat_id for a in plan.assignments if a.role != "SKIP" and 0 <= a.mat_id < len(kn5.materials)})
 
     skin_files = {}
-    if skin_dir and not all_skins:
+    skin_files_by_stem = {}
+    if skin_dir:
         sp = Path(skin_dir)
         if sp.is_dir():
-            for f in sp.iterdir():
+            for f in sorted(sp.iterdir(), key=lambda p: (0 if p.suffix.lower() == ".dds" else 1, p.name.lower())):
                 if f.is_file() and f.suffix.lower() in (".dds", ".png", ".jpg", ".jpeg", ".tga"):
-                    skin_files[f.name.lower()] = f
+                    fl = f.name.lower()
+                    if fl in ("preview.jpg", "preview.png", "livery.png"):
+                        continue
+                    skin_files[fl] = f
+                    skin_files_by_stem.setdefault(f.stem.lower(), f)
             if skin_files:
-                log(f"AC skin '{sp.name}': {len(skin_files)} texture override(s) available")
+                log(f"AC skin '{sp.name}': {len(skin_files)} texture override(s) prioritized over embedded KN5")
 
     mtx_files = {}
     dds_files = {}
@@ -59,34 +65,46 @@ def convert_materials(
     mat_paths_redlight = {}
     mirror_mat_ids = set()
     mat_uv_scales = {}
+    mat_uv1_scales = {}
     mat_ao_maps = {}
     paint_mats = []
     used_names = set()
     mat_conv_specs = []
+    has_carbon_layer = False
+    csp_mat_ovs = resolve_material_csp_overrides(kn5, ac_data) if ac_data else {}
 
     # Cache already-processed identical raw texture blobs to avoid duplicating DDS across materials
     tex_cache = {}  # key tuple -> pak_path
 
+    def raw_tex_embedded(name, src_kn5=None):
+        if not name:
+            return None
+        nl = name.lower()
+        if src_kn5 is not None:
+            t_lod = src_kn5.textures_by_name.get(nl)
+            if t_lod and t_lod.data:
+                return t_lod.data
+        t = kn5.textures_by_name.get(nl)
+        return t.data if (t and t.data) else None
+
     def raw_tex(name, src_kn5=None):
         if not name:
             return None, False
-        sf = skin_files.get(name.lower())
+        nl = name.lower()
+        sf = skin_files.get(nl) or skin_files_by_stem.get(Path(name).stem.lower())
         if sf is not None:
             return sf.read_bytes(), True
-        if src_kn5 is not None:
-            t_lod = src_kn5.textures_by_name.get(name.lower())
-            if t_lod and t_lod.data:
-                return t_lod.data, False
-        t = kn5.textures_by_name.get(name.lower())
-        return (t.data if (t and t.data) else None), False
+        return raw_tex_embedded(name, src_kn5), False
 
-    def emit_standard_material(km, mid: int, ams_sh: str, stem: str, *, record_uv_ao: bool = True, force_glow_rgb=None, src_kn5=None, uv_out=None, ao_out=None):
-        t_diff_name = km.tex("txDiffuse")
-        t_maps_name = km.tex("txMaps")
-        t_norm_name = km.tex("txNormal")
-        t_det_name = km.tex("txDetail")
-        t_det_norm_name = km.tex("txNormalDetail")
-        t_em_name = km.tex("txEmissive") or km.tex("txGlow")
+    def emit_standard_material(km, mid: int, ams_sh: str, stem: str, *, record_uv_ao: bool = True, force_glow_rgb=None, src_kn5=None, uv_out=None, uv1_out=None, ao_out=None):
+        csp_ov = csp_mat_ovs.get(mid) if src_kn5 is None else None
+        csp_tex = (csp_ov or {}).get("textures") or {}
+        t_diff_name = csp_tex.get("TXDIFFUSE") or csp_tex.get("txDiffuse") or km.tex("txDiffuse")
+        t_maps_name = csp_tex.get("TXMAPS") or csp_tex.get("txMaps") or km.tex("txMaps")
+        t_norm_name = csp_tex.get("TXNORMAL") or csp_tex.get("txNormal") or km.tex("txNormal")
+        t_det_name = csp_tex.get("TXDETAIL") or csp_tex.get("txDetail") or km.tex("txDetail")
+        t_det_norm_name = csp_tex.get("TXNORMALDETAIL") or csp_tex.get("txNormalDetail") or km.tex("txNormalDetail")
+        t_em_name = csp_tex.get("TXEMISSIVE") or csp_tex.get("txEmissive") or km.tex("txEmissive") or km.tex("txGlow")
         t_blur_name = km.tex("txBlur")
 
         diff_b, diff_from_skin = raw_tex(t_diff_name, src_kn5)
@@ -99,13 +117,33 @@ def convert_materials(
         blur_is_nm = bool(t_blur_name and any(k in t_blur_name.lower() for k in ("nm.", "_nm", "norm", "bump")))
         blur_b, _ = (None, False) if blur_is_nm else raw_tex(t_blur_name, src_kn5)
 
-        keep_alpha = ams_sh in ("glass", "glass_windscreen", "dashboard_glass", "vehicles_basic_alphatest", "vehicles_basic_translucent", "wheels_translucent")
-        is_light = ams_sh == "vehicles_basic_lights"
+        eff_blend = csp_ov["blend_mode"] if (csp_ov and csp_ov.get("blend_mode") is not None) else km.blend_mode
+        eff_at = csp_ov["alpha_tested"] if (csp_ov and csp_ov.get("alpha_tested") is not None) else km.alpha_tested
+        is_strictly_opaque = (int(eff_blend) == 0 and int(eff_at) == 0)
+        is_glass_shader = ams_sh in ("glass", "glass_windscreen", "dashboard_glass", "gauges_glass", "light_lens_glassy")
+        keep_alpha = is_glass_shader or (
+            (not is_strictly_opaque)
+            and ams_sh in ("vehicles_basic_alphatest", "vehicles_basic_translucent", "wheels_translucent", "grille_radiator", "grille_mesh_translucent", "leds_emissive", "vehicles_basic_lights_alphatest")
+        )
+        is_light = ams_sh in ("vehicles_basic_lights", "vehicles_basic_lights_alphatest", "gauges_backlit", "leds_steeringwheel", "mechanical_exhaust")
         ml = km.name.lower()
-        use_det = km.prop1("useDetail", 0.0) > 0.5
-        det_mult = round(km.prop1("detailUVMultiplier", 1.0), 2)
-        ks_diff_r = round(km.prop1("ksDiffuse", 0.4), 2)
-        ks_amb_r = round(km.prop1("ksAmbient", 0.3), 2)
+        eff_props = dict(km.props)
+        if csp_ov and csp_ov.get("props"):
+            for pk, pv in csp_ov["props"].items():
+                v1 = float(pv[0]) if pv else 0.0
+                v2 = (float(pv[0]), float(pv[1])) if len(pv) >= 2 else (v1, 0.0)
+                v3 = (float(pv[0]), float(pv[1]), float(pv[2])) if len(pv) >= 3 else (v1, v1, v1)
+                v4 = (float(pv[0]), float(pv[1]), float(pv[2]), float(pv[3])) if len(pv) >= 4 else (v3[0], v3[1], v3[2], 1.0)
+                eff_props[pk] = (v1, v2, v3, v4)
+
+        def _ep1(name, default):
+            v = eff_props.get(name)
+            return float(v[0]) if v is not None else float(default)
+
+        use_det = _ep1("useDetail", 0.0) > 0.5
+        det_mult = round(_ep1("detailUVMultiplier", 1.0), 2)
+        ks_diff_r = round(_ep1("ksDiffuse", 0.4), 2)
+        ks_amb_r = round(_ep1("ksAmbient", 0.3), 2)
 
         conv = ams_tex.ac_maps_to_ams2(
             diff_bytes=diff_b,
@@ -114,7 +152,7 @@ def convert_materials(
             detail_bytes=det_b,
             detail_norm_bytes=det_norm_b,
             emissive_bytes=em_b if is_light else None,
-            props=km.props,
+            props=eff_props,
             ams_shader=ams_sh,
             keep_alpha=keep_alpha,
             is_light=is_light,
@@ -129,9 +167,12 @@ def convert_materials(
 
         if record_uv_ao:
             u_tgt = uv_out if uv_out is not None else mat_uv_scales
+            u1_tgt = uv1_out if uv1_out is not None else mat_uv1_scales
             a_tgt = ao_out if ao_out is not None else mat_ao_maps
             if conv.get("uv_scale", 1.0) > 1.01:
                 u_tgt[mid] = float(conv["uv_scale"])
+            if conv.get("uv1_scale", 1.0) > 1.01:
+                u1_tgt[mid] = float(conv["uv1_scale"])
             if conv.get("ao_rgb") is not None:
                 a_tgt[mid] = conv["ao_rgb"]
 
@@ -203,14 +244,18 @@ def convert_materials(
         else:
             tex_paths["norm"] = r"vehicles\textures\common_normal_dummy.dds"
 
+        # Keep bodywork2 strictly on bodywork2.fx (verified permutation: USE_FRESNEL + scalar fresnelFactor,
+        # opaque Alpha=255, no unsupported FRESNEL_MAPPING define and no Alpha=0 mixed_carbon_vinyls mask).
+        emit_sh = ams_sh
+
         # Glow / Emissive
         if conv["glow"]:
             gp = f"{tex_prefix}_glow.dds"
             dds_files[gp] = conv["glow"]
             tex_paths["glow"] = gp
 
-        # Wheel & brake-disc spinning blur textures (`blurredDiffuseTexture` + `blurredSpecularTexture`)
-        if ams_sh in ("wheels", "wheels_translucent", "wheels_disc"):
+        # Wheel, tyre & brake-disc spinning blur textures (`blurredDiffuseTexture` + `blurredSpecularTexture`)
+        if ams_sh in ("wheels", "wheels_rim", "tyres", "wheels_translucent", "wheels_disc"):
             bd_key = ("blur_diff", tex_paths["diff"], (t_blur_name or "").lower())
             if bd_key in tex_cache:
                 tex_paths["blur_diff"] = tex_cache[bd_key]
@@ -249,15 +294,39 @@ def convert_materials(
                     tex_paths["blur_spec"] = tex_paths["spec"]
 
         # Double-sided rendering (`EBFCT_NONE`) for thin AC trims, exterior plastics, brake discs, glass, grilles,
-        # nets, banners, and interior panels so single-sided meshes never pop or turn hollow from reverse angles.
+        # nets, banners, fabrics, and interior panels so single-sided meshes never pop or turn hollow from reverse angles.
+        csp_dbl = csp_ov.get("double_sided") if csp_ov else None
         double_sided = (
-            ams_sh in ("glass", "glass_windscreen", "dashboard_glass", "vehicles_basic_alphatest", "vehicles_basic_translucent", "bodywork_carbon_cpit", "bodywork_plastic", "wheels_disc")
-            or km.blend_mode in (1, 2)
-            or bool(km.alpha_tested)
-            or any(k in ml for k in ("int_", "interior", "rubber", "seal", "trim", "plastic", "grille", "mesh", "net", "belt", "banner", "glass", "window", "door", "carbon", "cage"))
+            bool(csp_dbl)
+            if csp_dbl is not None
+            else (
+                emit_sh in (
+                    "glass", "glass_windscreen", "dashboard_glass", "gauges_glass", "light_lens_glassy",
+                    "vehicles_basic_alphatest", "vehicles_basic_translucent", "vehicles_basic_lights_alphatest",
+                    "grille_radiator", "grille_mesh_translucent",
+                    "bodywork_carbon_cpit", "dash_carbon", "bodywork_plastic",
+                    "wheels", "wheels_rim", "tyres", "wheels_disc",
+                )
+                or int(eff_blend) in (1, 2)
+                or bool(eff_at)
+                or any(k in ml for k in (
+                    "int_", "interior", "rubber", "seal", "trim", "plastic", "grille", "grill",
+                    "mesh", "net", "belt", "harness", "cint", "fabric", "cloth", "alcantara",
+                    "suede", "carpet", "seat", "banner", "glass", "window", "door", "carbon", "cage", "duct",
+                ))
+            )
         )
         cull_mode = "EBFCT_NONE" if double_sided else "EBFCT_ANTICLOCKWISE"
-        xml = ams_mats.build_mtx_xml(stem.upper(), ams_sh, tex_paths, params=conv["params"], cull=cull_mode)
+        force_op = (
+            emit_sh in ("bodywork2", "bodywork_chrome", "bodywork_carbon", "bodywork_plastic", "bodywork_carbon_cpit", "dash_carbon", "wheels_rim", "tyres")
+            or (is_strictly_opaque and emit_sh not in ("glass", "glass_windscreen", "dashboard_glass", "gauges_glass", "light_lens_glassy", "leds_emissive", "lightglow_billboard"))
+        )
+        alpha_ref_val = eff_props.get("ksAlphaRef", (0.5,))[0] if (eff_at and not force_op) else None
+        xml = ams_mats.build_mtx_xml(
+            stem.upper(), emit_sh, tex_paths, params=conv["params"], cull=cull_mode,
+            force_opaque=force_op, alpha_ref=alpha_ref_val,
+        )
+        xml = ams_mats.ensure_wrap_samplers(xml)
         return xml, tex_paths
 
     shared_light_mats = getattr(plan, "shared_light_mats", None) or set()
@@ -287,16 +356,21 @@ def convert_materials(
             mtx_files[mtx_rel] = xml.encode("utf-8")
             continue
 
-        if ams_sh == "hud_solid":
-            # LCD display uses shared AMS 2 MFD texture + Motec_Emissive
-            xml = ams_mats.build_mtx_xml(stem.upper(), "hud_solid", {}, params={"emissionStrength": 0.25})
+        if ams_sh in ("hud_solid", "display_lcd", "leds_emissive"):
+            # LCD display / Shift LEDs use shared AMS 2 MFD texture + Motec_Emissive / HUD_Translucent_Emissive
+            xml = ams_mats.build_mtx_xml(stem.upper(), ams_sh, {}, params={"emissionStrength": 0.4 if ams_sh == "leds_emissive" else 0.25})
             mtx_files[mtx_rel] = xml.encode("utf-8")
             continue
 
         xml, tex_paths = emit_standard_material(km, mid, ams_sh, stem, record_uv_ao=True)
         mtx_files[mtx_rel] = xml.encode("utf-8")
         if ams_sh == "bodywork2":
-            paint_mats.append({"mat_id": mid, "name": km.name, "mtx": mtx_rel, "diffuse": tex_paths["diff"]})
+            paint_mats.append({
+                "mat_id": mid,
+                "name": km.name,
+                "mtx": mtx_rel,
+                "diffuse": tex_paths.get("vinyls") or tex_paths["diff"],
+            })
         if km.tex("txDiffuse") and tex_paths.get("diff"):
             mat_conv_specs.append({
                 "mid": mid,
@@ -308,13 +382,13 @@ def convert_materials(
                 "t_maps_name": km.tex("txMaps"),
                 "t_det_name": km.tex("txDetail"),
                 "t_det_norm_name": km.tex("txNormalDetail"),
-                "keep_alpha": ams_sh in ("glass", "glass_windscreen", "dashboard_glass", "vehicles_basic_alphatest", "vehicles_basic_translucent", "wheels_translucent"),
-                "is_light": ams_sh == "vehicles_basic_lights",
+                "keep_alpha": ams_sh in ("glass", "glass_windscreen", "dashboard_glass", "vehicles_basic_alphatest", "vehicles_basic_translucent", "wheels_translucent", "vehicles_basic_lights_alphatest"),
+                "is_light": ams_sh in ("vehicles_basic_lights", "vehicles_basic_lights_alphatest"),
             })
 
         # If a glowing light material (e.g. MAT[30] GREY) is ALSO shared by non-light body geometry
         # (e.g. EXHAUST), emit a clean non-light metallic/basic variant for those non-light meshes!
-        if mid in shared_light_mats and ams_sh == "vehicles_basic_lights":
+        if mid in shared_light_mats and ams_sh in ("vehicles_basic_lights", "vehicles_basic_lights_alphatest"):
             nl_stem = f"{stem}_nonlight"
             while nl_stem in used_names:
                 nl_stem += "_2"
@@ -326,13 +400,13 @@ def convert_materials(
 
         # If a neutral/white light material (e.g. MAT[30] GREY using WHITE.dds) is used on rear
         # BRAKE / TAIL / RAIN lamps, emit a vivid RED-glowing variant so rear brake lights glow red!
-        if mid in red_light_mats and ams_sh == "vehicles_basic_lights":
+        if mid in red_light_mats and ams_sh in ("vehicles_basic_lights", "vehicles_basic_lights_alphatest"):
             rl_stem = f"{stem}_redlight"
             while rl_stem in used_names:
                 rl_stem += "_2"
             used_names.add(rl_stem)
             rl_mtx_rel = f"vehicles\\{car_key}\\{rl_stem}.mtx"
-            rl_xml, _ = emit_standard_material(km, mid, "vehicles_basic_lights", rl_stem, record_uv_ao=False, force_glow_rgb=(255, 18, 12))
+            rl_xml, _ = emit_standard_material(km, mid, ams_sh, rl_stem, record_uv_ao=False, force_glow_rgb=(255, 18, 12))
             mtx_files[rl_mtx_rel] = rl_xml.encode("utf-8")
             mat_paths_redlight[mid] = rl_mtx_rel
 
@@ -342,29 +416,32 @@ def convert_materials(
     if flares_mtx not in mtx_files:
         mtx_files[flares_mtx] = ams_mats.build_mtx_xml(f"{pre}lightflares".upper(), "lightglow_billboard", {}).encode("utf-8")
 
-    # Add generic LCD + LCD_LIGHT materials if any dash or steering-wheel display/LED mesh exists
+    # Add collision-proof LCD + LCD_LIGHT + live MIRROR materials (never collide with AC materials named `LCD` or `MIRROR`!)
     pre = stem_prefix if stem_prefix else "generic_"
-    lcd_mtx = f"vehicles\\{car_key}\\{pre}lcd.mtx"
-    lcd_light_mtx = f"vehicles\\{car_key}\\{pre}lcd_light.mtx"
-    mirror_mtx = f"vehicles\\{car_key}\\{pre}mirror.mtx"
+    lcd_mtx = f"vehicles\\{car_key}\\{pre}motec_lcd.mtx"
+    lcd_light_mtx = f"vehicles\\{car_key}\\{pre}motec_lcd_light.mtx"
+    mirror_mtx = f"vehicles\\{car_key}\\{pre}live_mirror.mtx"
     has_any_disp = bool(plan.by_role.get("DISPLAY_CPIT")) or any(
-        classify_display_node(kn5, a.node_idx)
+        classify_display_node(kn5, a.node_idx, ac_data=ac_data)
         for a in plan.by_role.get("STEERINGWHEEL_CPIT", [])
     )
     if has_any_disp:
-        if lcd_mtx not in mtx_files:
-            mtx_files[lcd_mtx] = ams_mats.build_mtx_xml(
-                f"{pre}lcd".upper(), "hud_solid", {},
-                params={"emissionStrength": 0.25, "globalSelfIlluminationFactor": 0.45},
-            ).encode("utf-8")
-        if lcd_light_mtx not in mtx_files:
-            mtx_files[lcd_light_mtx] = ams_mats.build_mtx_xml(
-                f"{pre}lcd_light".upper(), "hud_solid", {},
-                params={"emissionStrength": 0.25, "globalSelfIlluminationFactor": 0.45},
-            ).encode("utf-8")
-    if getattr(plan, "mirror_nodes", None) and mirror_mtx not in mtx_files:
+        mtx_files[lcd_mtx] = ams_mats.build_mtx_xml(
+            f"{pre}motec_lcd".upper(), "display_lcd", {},
+            params={"emissionStrength": 0.25, "globalSelfIlluminationFactor": 0.45},
+        ).encode("utf-8")
+        mtx_files[lcd_light_mtx] = ams_mats.build_mtx_xml(
+            f"{pre}motec_lcd_light".upper(), "display_lcd", {},
+            params={
+                "globalSpecularFactor": 0.02,
+                "globalSelfIlluminationFactor": 0.0,
+                "emissionStrength": 1.5,
+                "additiveSelfIllumination": True,
+            },
+        ).encode("utf-8")
+    if getattr(plan, "mirror_nodes", None):
         mtx_files[mirror_mtx] = ams_mats.build_mtx_xml(
-            f"{pre}mirror".upper(), "mirror", {}, cull="EBFCT_NONE",
+            f"{pre}live_mirror".upper(), "mirror", {}, cull="EBFCT_NONE",
         ).encode("utf-8")
 
     # Convert materials for any extra AC LOD .kn5 files (reusing LODA materials/textures when identical)
@@ -384,6 +461,7 @@ def convert_materials(
             l_redlight = {}
             l_mirror = set()
             l_uv = {}
+            l_uv1 = {}
             l_ao = {}
             l_shared = getattr(lod_plan, "shared_light_mats", None) or set()
             l_red = getattr(lod_plan, "red_light_mats", None) or set()
@@ -404,6 +482,8 @@ def convert_materials(
                         l_mirror.add(lmid)
                     if bmid in mat_uv_scales:
                         l_uv[lmid] = mat_uv_scales[bmid]
+                    if bmid in mat_uv1_scales:
+                        l_uv1[lmid] = mat_uv1_scales[bmid]
                     if bmid in mat_ao_maps:
                         l_ao[lmid] = mat_ao_maps[bmid]
                     continue
@@ -422,11 +502,11 @@ def convert_materials(
                     l_mirror.add(lmid)
                     mtx_files[mtx_rel] = ams_mats.build_mtx_xml(stem.upper(), "mirror", {}, cull="EBFCT_NONE").encode("utf-8")
                     continue
-                if ams_sh == "hud_solid":
-                    mtx_files[mtx_rel] = ams_mats.build_mtx_xml(stem.upper(), "hud_solid", {}, params={"emissionStrength": 0.25}).encode("utf-8")
+                if ams_sh in ("hud_solid", "display_lcd", "leds_emissive"):
+                    mtx_files[mtx_rel] = ams_mats.build_mtx_xml(stem.upper(), ams_sh, {}, params={"emissionStrength": 0.4 if ams_sh == "leds_emissive" else 0.25}).encode("utf-8")
                     continue
 
-                xml, tex_paths = emit_standard_material(km, lmid, ams_sh, stem, record_uv_ao=True, src_kn5=lod_kn5, uv_out=l_uv, ao_out=l_ao)
+                xml, tex_paths = emit_standard_material(km, lmid, ams_sh, stem, record_uv_ao=True, src_kn5=lod_kn5, uv_out=l_uv, uv1_out=l_uv1, ao_out=l_ao)
                 mtx_files[mtx_rel] = xml.encode("utf-8")
                 if km.tex("txDiffuse") and tex_paths.get("diff"):
                     mat_conv_specs.append({
@@ -467,14 +547,23 @@ def convert_materials(
                 "mat_paths_redlight": l_redlight,
                 "mirror_mat_ids": l_mirror,
                 "mat_uv_scales": l_uv,
+                "mat_uv1_scales": l_uv1,
                 "mat_ao_maps": l_ao,
             }
 
     # Convert ALL AC skins/liveries into per-livery DDS files for AMS 2 `.rcf` selection
     liveries = []
     if all_skins:
+        # Ensure the user's selected skin_dir comes FIRST as LIVERY="51" (default livery in AMS 2)
+        ordered_skins = list(all_skins)
+        if skin_dir:
+            try:
+                sel_res = Path(skin_dir).resolve()
+                ordered_skins.sort(key=lambda s: 0 if (s.get("path") and Path(s["path"]).resolve() == sel_res) else 1)
+            except Exception:
+                pass
         skin_dds_cache = {}  # (sha1_diff, sha1_maps, ams_sh, keep_alpha, is_light, mat_stem) -> dds_rel
-        for idx, sk in enumerate(all_skins):
+        for idx, sk in enumerate(ordered_skins):
             liv_id = 51 + idx
             sp = Path(sk["path"])
             s_by_name = {}
@@ -500,18 +589,22 @@ def convert_materials(
                     continue
                 seen_base_dds.add(bd.lower())
                 s_diff_b = sf.read_bytes()
-                # Also allow skin-specific txMaps if overridden in the same folder
+                # Also allow skin-specific txMaps/txDetail if overridden in THIS skin folder (never leak UI skin_dir!)
                 tm = spec["t_maps_name"]
                 sf_m = (s_by_name.get(tm.lower()) or s_by_stem.get(Path(tm).stem.lower())) if tm else None
-                s_maps_b = sf_m.read_bytes() if sf_m is not None else raw_tex(tm)[0]
+                s_maps_b = sf_m.read_bytes() if sf_m is not None else raw_tex_embedded(tm)
                 h_diff = hashlib.sha1(s_diff_b).hexdigest()
                 h_maps = hashlib.sha1(s_maps_b).hexdigest() if s_maps_b else ""
                 ckey = (h_diff, h_maps, spec["ams_sh"], spec["keep_alpha"], spec["is_light"])
                 if ckey in skin_dds_cache:
                     skin_dds_rel = skin_dds_cache[ckey]
                 else:
-                    s_det_b, _ = raw_tex(spec["t_det_name"])
-                    s_dn_b, _ = raw_tex(spec["t_det_norm_name"])
+                    tdet = spec["t_det_name"]
+                    sf_d = (s_by_name.get(tdet.lower()) or s_by_stem.get(Path(tdet).stem.lower())) if tdet else None
+                    s_det_b = sf_d.read_bytes() if sf_d is not None else raw_tex_embedded(tdet)
+                    tdn = spec["t_det_norm_name"]
+                    sf_dn = (s_by_name.get(tdn.lower()) or s_by_stem.get(Path(tdn).stem.lower())) if tdn else None
+                    s_dn_b = sf_dn.read_bytes() if sf_dn is not None else raw_tex_embedded(tdn)
                     km = spec["km"]
                     conv = ams_tex.ac_maps_to_ams2(
                         diff_bytes=s_diff_b,
@@ -553,7 +646,9 @@ def convert_materials(
         "mat_paths_redlight": mat_paths_redlight,
         "mirror_mat_ids": mirror_mat_ids,
         "mat_uv_scales": mat_uv_scales,
+        "mat_uv1_scales": mat_uv1_scales,
         "mat_ao_maps": mat_ao_maps,
+        "has_carbon_layer": has_carbon_layer,
         "paint_mats": paint_mats,
         "extra_lod_mats": extra_lod_mats,
         "liveries": liveries,

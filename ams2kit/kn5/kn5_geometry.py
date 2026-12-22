@@ -29,6 +29,8 @@ DEFAULT_LIGHT_IDS = {
     "BRAKE_L": (3.0, -3.0),
     "BRAKE_R": (4.0, -3.0),
     "BRAKE_C": (3.0, -3.0),
+    "BRAKE_TAIL_L": (3.0, -3.0),
+    "BRAKE_TAIL_R": (4.0, -3.0),
     "TAIL_L": (5.0, -1.5),
     "TAIL_R": (6.0, -1.5),
     "REVERSE_L": (9.0, -2.0),
@@ -53,26 +55,55 @@ DISC_LIGHT_IDS = {
 
 
 # ------------------------------------------------------------------ Math / Coordinate transforms
-def ac_matrix_to_ams2_pose(m_ac_row: np.ndarray):
-    """Convert a 4x4 row-major AC world transform -> (offset_ams2 (3,), quat_xyzw (4,)) for `.vhf` <MATRIX>.
+def ac_to_ams2_transform(
+    value,
+    *,
+    graphics_offset=(0.0, 0.0, 0.0),
+    y_offset: float = 0.0,
+    is_vector: bool = False,
+    is_matrix: bool = False,
+):
+    """Centralized Assetto Corsa -> AMS 2 transform (GRAPHICS_OFFSET + axis conversion Z -> -Z).
 
-    AC -> AMS 2 reflection S = diag(1, 1, -1):
-      t_ams2 = (tx, ty, -tz)
-      R_col_ac = m_ac_row[:3, :3].T
-      R_col_ams2 = S @ R_col_ac @ S   (proper rotation, det = +1)
+    - Points / `(N, 3)` arrays: `(x + gx, y + gy + y_offset, -(z + gz))`
+    - Vectors / normals (`is_vector=True`): `(vx, vy, -vz)` (no translation)
+    - 4x4 row-major AC matrix (`is_matrix=True`): `(offset_ams2, quat_xyzw)`
     """
     S = np.diag([1.0, 1.0, -1.0])
-    t = m_ac_row[3, :3]
-    offset = (float(t[0]), float(t[1]), float(-t[2]))
-    R_ac = m_ac_row[:3, :3].T.copy()
-    # Orthonormalize rotation part (strips any scale)
-    u, _, vt = np.linalg.svd(R_ac)
-    R_ac = u @ vt
-    if np.linalg.det(R_ac) < 0:
-        u[:, -1] *= -1
+    gx, gy, gz = (float(graphics_offset[0]), float(graphics_offset[1]), float(graphics_offset[2]))
+
+    if is_matrix:
+        m_ac_row = np.asarray(value, dtype=np.float64)
+        t = m_ac_row[3, :3]
+        offset = ac_to_ams2_transform(t, graphics_offset=graphics_offset, y_offset=y_offset)
+        R_ac = m_ac_row[:3, :3].T.copy()
+        u, _, vt = np.linalg.svd(R_ac)
         R_ac = u @ vt
-    R_ams = S @ R_ac @ S
-    return offset, _mat3_to_quat_xyzw(R_ams)
+        if np.linalg.det(R_ac) < 0:
+            u[:, -1] *= -1
+            R_ac = u @ vt
+        R_ams = S @ R_ac @ S
+        return offset, _mat3_to_quat_xyzw(R_ams)
+
+    if isinstance(value, np.ndarray):
+        arr = value.astype(np.float64).copy()
+        if is_vector:
+            arr[..., 2] *= -1.0
+        else:
+            arr[..., 0] += gx
+            arr[..., 1] += gy + float(y_offset)
+            arr[..., 2] = -(arr[..., 2] + gz)
+        return arr
+
+    x, y, z = float(value[0]), float(value[1]), float(value[2])
+    if is_vector:
+        return (x, y, -z)
+    return (x + gx, y + gy + float(y_offset), -(z + gz))
+
+
+def ac_matrix_to_ams2_pose(m_ac_row: np.ndarray, *, graphics_offset=(0.0, 0.0, 0.0), y_offset: float = 0.0):
+    """Convert a 4x4 row-major AC world transform -> (offset_ams2 (3,), quat_xyzw (4,)) for `.vhf` <MATRIX>."""
+    return ac_to_ams2_transform(m_ac_row, graphics_offset=graphics_offset, y_offset=y_offset, is_matrix=True)
 
 
 def _mat3_to_quat_xyzw(m: np.ndarray):
@@ -153,10 +184,42 @@ def _compute_vertex_ao(role: str, p_ams: np.ndarray, p_loc: np.ndarray, n_ams: n
     return np.clip(ao, floor, 0.98).astype(np.float32)
 
 
-def resolve_needle_pivot_ams2(kn5: Kn5File, items: list, pivot_mat_ac, sibling_pivots: dict | None = None):
+def resolve_steer_pivot_ams2(
+    kn5: Kn5File,
+    items: list,
+    steer_pivot_ac,
+    *,
+    graphics_offset=(0.0, 0.0, 0.0),
+) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+    """Return `(offset_ams2, quat_xyzw)` for steering wheel so its `.meb` is centered at `(0, 0, 0)` local space
+    while preserving the steering column tilt angle in the `.vhf` parent `<MATRIX>`."""
+    if steer_pivot_ac is not None:
+        soff, squat = ac_matrix_to_ams2_pose(steer_pivot_ac, graphics_offset=graphics_offset)
+    else:
+        soff, squat = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
+
+    pts = []
+    for a in (items or []):
+        nd = kn5.nodes[a.node_idx]
+        if nd.num_tris > 0 and nd.pos is not None:
+            pts.append(ac_to_ams2_transform(kn5.world_positions(nd), graphics_offset=graphics_offset))
+    if not pts:
+        return (soff if steer_pivot_ac is not None else (0.34, 0.72, -0.30)), squat
+
+    all_p = np.concatenate(pts, axis=0)
+    cent = all_p.mean(axis=0)
+    # Guard: if STEER_HR dummy was missing or left at origin (0,0,0), center pivot on wheel mesh centroid
+    if steer_pivot_ac is None or (math.sqrt(soff[0] ** 2 + soff[1] ** 2 + soff[2] ** 2) < 0.08 and float(np.linalg.norm(cent)) > 0.25):
+        soff = (float(cent[0]), float(cent[1]), float(cent[2]))
+    return soff, squat
+
+
+def resolve_needle_pivot_ams2(
+    kn5: Kn5File, items: list, pivot_mat_ac, sibling_pivots: dict | None = None, *, graphics_offset=(0.0, 0.0, 0.0),
+):
     """Return `(offset_ams2, quat_xyzw)` for an analog needle role, repairing missing origins or flat matrices."""
     if pivot_mat_ac is not None:
-        noff, nquat = ac_matrix_to_ams2_pose(pivot_mat_ac)
+        noff, nquat = ac_to_ams2_transform(pivot_mat_ac, graphics_offset=graphics_offset, is_matrix=True)
     else:
         noff, nquat = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
 
@@ -164,8 +227,7 @@ def resolve_needle_pivot_ams2(kn5: Kn5File, items: list, pivot_mat_ac, sibling_p
     for a in items:
         nd = kn5.nodes[a.node_idx]
         if nd.num_tris > 0 and nd.pos is not None:
-            wp = kn5.world_positions(nd).astype(np.float64).copy()
-            wp[:, 2] *= -1.0
+            wp = ac_to_ams2_transform(kn5.world_positions(nd), graphics_offset=graphics_offset)
             pts.append(wp)
     if not pts:
         return noff, nquat
@@ -250,6 +312,32 @@ def _map_lcd_uvs(p_loc: np.ndarray, n_loc: np.ndarray, uv: np.ndarray, rect: tup
     py = rel @ ev
     px_lo, px_hi = float(px.min()), float(px.max())
     py_lo, py_hi = float(py.min()), float(py.max())
+    # Guard against broken/in-plane AC mesh normals collapsing either screen axis: recover true plane normal via SVD
+    if (px_hi - px_lo < 1e-4 or py_hi - py_lo < 1e-4) and len(p_loc) >= 3:
+        try:
+            _, _, vt = np.linalg.svd(rel, full_matrices=False)
+            en_svd = vt[-1].copy()
+            if en_svd[2] < 0.0:
+                en_svd = -en_svd
+            en_svd /= max(float(np.linalg.norm(en_svd)), 1e-9)
+            uh2 = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            if abs(float(np.dot(en_svd, uh2))) > 0.98:
+                uh2 = np.array([0.0, 0.0, -1.0], dtype=np.float64)
+            eu2 = np.cross(en_svd, uh2)
+            eu2 /= max(float(np.linalg.norm(eu2)), 1e-9)
+            if eu2[0] > 0.0:
+                eu2 = -eu2
+            ev2 = np.cross(en_svd, eu2)
+            ev2 /= max(float(np.linalg.norm(ev2)), 1e-9)
+            if ev2[1] > 0.0:
+                ev2 = -ev2
+            px2, py2 = rel @ eu2, rel @ ev2
+            if float(px2.max() - px2.min()) > 1e-4 and float(py2.max() - py2.min()) > 1e-4:
+                px, py = px2, py2
+                px_lo, px_hi = float(px.min()), float(px.max())
+                py_lo, py_hi = float(py.min()), float(py.max())
+        except Exception:
+            pass
     nu_p = (px - px_lo) / max(px_hi - px_lo, 1e-5)
     nv_p = (py - py_lo) / max(py_hi - py_lo, 1e-5)
 
@@ -286,10 +374,10 @@ def _map_led_uvs(p_loc: np.ndarray, uv: np.ndarray, rect: tuple) -> np.ndarray:
     lu0, lv0, lu1, lv1 = rect
     du_p = lu1 - lu0
     dv_p = lv1 - lv0
-    ilu0 = lu0 + 0.15 * du_p
-    ilu1 = lu1 - 0.15 * du_p
-    ilv0 = lv0 + 0.15 * dv_p
-    ilv1 = lv1 - 0.15 * dv_p
+    ilu0 = lu0 + 0.04 * du_p
+    ilu1 = lu1 - 0.04 * du_p
+    ilv0 = lv0 + 0.04 * dv_p
+    ilv1 = lv1 - 0.04 * dv_p
 
     u_lo, u_hi = float(uv[:, 0].min()), float(uv[:, 0].max())
     v_lo, v_hi = float(uv[:, 1].min()), float(uv[:, 1].max())
@@ -307,6 +395,104 @@ def _map_led_uvs(p_loc: np.ndarray, uv: np.ndarray, rect: tuple) -> np.ndarray:
     out[:, 0] = ilu0 + np.clip(nu, 0.0, 1.0) * (ilu1 - ilu0)
     out[:, 1] = ilv0 + np.clip(nv, 0.0, 1.0) * (ilv1 - ilv0)
     return out
+
+
+def _fit_circular_led_disc(
+    kn5: Kn5File,
+    node,
+    p_ams: np.ndarray,
+    n_ams: np.ndarray,
+    uv_dx: np.ndarray,
+    tex_rgba_cache: dict,
+):
+    """Replace an alpha-cutout flat LED sprite quad (`num_tris <= 4`) with a fitted 12-gon circular 3D disc."""
+    if node.num_tris > 4 or len(p_ams) < 3 or not (0 <= node.mat_id < len(kn5.materials)):
+        return None
+    mat = kn5.materials[node.mat_id]
+    if mat.blend_mode != 1 and mat.alpha_tested != 1:
+        return None
+    tname = mat.tex("txDiffuse") or mat.tex("txEmissive")
+    if not tname:
+        return None
+    tk = tname.lower()
+    if tk not in tex_rgba_cache:
+        kt = kn5.textures_by_name.get(tname) or next(
+            (v for nm, v in kn5.textures_by_name.items() if nm.lower() == tk), None
+        )
+        tex_rgba_cache[tk] = ams_tex.decode_image_bytes(kt.data) if (kt and kt.data) else None
+    arr = tex_rgba_cache[tk]
+    if arr is None or arr.ndim != 3 or arr.shape[2] < 4:
+        return None
+
+    ush = math.floor(float(uv_dx[:, 0].min()) + 1e-4)
+    vsh = math.floor(float(uv_dx[:, 1].min()) + 1e-4)
+    uw = np.clip(uv_dx[:, 0] - ush, 0.0, 1.0)
+    vw = np.clip(uv_dx[:, 1] - vsh, 0.0, 1.0)
+    if float(uw.max() - uw.min()) < 1e-3 or float(vw.max() - vw.min()) < 1e-3:
+        return None
+
+    h_im, w_im = arr.shape[:2]
+    x0 = max(0, int(round(float(uw.min()) * w_im)))
+    x1 = min(w_im, int(round(float(uw.max()) * w_im)))
+    y0 = max(0, int(round(float(vw.min()) * h_im)))
+    y1 = min(h_im, int(round(float(vw.max()) * h_im)))
+    if (x1 - x0) < 4 or (y1 - y0) < 4:
+        return None
+
+    patch_a = arr[y0:y1, x0:x1, 3]
+    corners_a = (int(patch_a[0, 0]), int(patch_a[0, -1]), int(patch_a[-1, 0]), int(patch_a[-1, -1]))
+    use_alpha = max(corners_a) < 40 and int(patch_a.max()) > 120
+    if use_alpha:
+        mask = patch_a >= 64
+    elif mat.blend_mode == 1 and int(patch_a.min()) >= 240:
+        patch_l = arr[y0:y1, x0:x1, :3].max(axis=-1)
+        corners_l = (int(patch_l[0, 0]), int(patch_l[0, -1]), int(patch_l[-1, 0]), int(patch_l[-1, -1]))
+        if max(corners_l) >= 32 or int(patch_l.max()) <= 120:
+            return None
+        mask = patch_l >= 64
+    else:
+        return None
+
+    fill = float(mask.mean())
+    if fill < 0.04 or fill > 0.78:
+        return None
+    ys, xs = np.where(mask)
+    if len(xs) < 4:
+        return None
+
+    cu = (x0 + 0.5 * (int(xs.min()) + int(xs.max()))) / float(w_im)
+    cv = (y0 + 0.5 * (int(ys.min()) + int(ys.max()))) / float(h_im)
+    ru = 0.5 * (int(xs.max()) - int(xs.min()) + 1) / float(w_im)
+    rv = 0.5 * (int(ys.max()) - int(ys.min()) + 1) / float(h_im)
+
+    a_mat = np.column_stack([uw, vw, np.ones(len(uw), dtype=np.float64)])
+    m_fit, _, rank, _ = np.linalg.lstsq(a_mat, p_ams, rcond=None)
+    if rank < 3 or float(np.max(np.linalg.norm(a_mat @ m_fit - p_ams, axis=1))) >= 2e-3:
+        return None
+
+    n_segs = 12
+    thetas = np.linspace(0.0, 2.0 * math.pi, n_segs, endpoint=False)
+    cos_t = np.cos(thetas)
+    sin_t = np.sin(thetas)
+    u_pts = np.concatenate([[cu], cu + ru * cos_t])
+    v_pts = np.concatenate([[cv], cv + rv * sin_t])
+    p_disc = np.column_stack([u_pts, v_pts, np.ones(n_segs + 1, dtype=np.float64)]) @ m_fit
+
+    n_avg = n_ams.mean(axis=0).astype(np.float64)
+    n_len = float(np.linalg.norm(n_avg))
+    n_avg = (n_avg / n_len) if n_len > 1e-6 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    n_disc = np.repeat(n_avg[None, :], n_segs + 1, axis=0)
+
+    uv_u = np.concatenate([[0.5], 0.5 + 0.5 * cos_t])
+    uv_v = np.concatenate([[0.5], 0.5 + 0.5 * sin_t])
+    uv_disc = np.column_stack([uv_u, uv_v])
+
+    tris_disc = np.array([(0, 1 + k, 1 + ((k + 1) % n_segs)) for k in range(n_segs)], dtype=np.int64)
+    e1 = p_disc[tris_disc[:, 1]] - p_disc[tris_disc[:, 0]]
+    e2 = p_disc[tris_disc[:, 2]] - p_disc[tris_disc[:, 0]]
+    if float(np.mean(np.cross(e1, e2) @ n_avg)) < 0.0:
+        tris_disc = tris_disc[:, [0, 2, 1]]
+    return p_disc, n_disc, uv_disc, tris_disc
 
 
 def extract_display_layout_from_meb(dm: R.Meb) -> dict | None:
@@ -508,17 +694,29 @@ def resolve_display_mappings(
         for si, nm in enumerate(ser.get("names") or []):
             rpm_ini_order.setdefault(nm.lower(), base_oi + si)
 
+    static_nodes = set(layout.get("static_display_nodes") or ())
+    rearcam_nodes = set(layout.get("rearcam_nodes") or ())
+
     node_kinds = {}
     node_force_mats = {}
     led_uv_map = {}
-    lcd_items, led_items = [], []
+    lcd_items, led_items, static_items, rearcam_items = [], [], [], []
     by_group_rpm = {}  # role -> [a] (map DISPLAY_CPIT & STEERINGWHEEL_CPIT shift strips independently)
     warn_list = []
 
     lcd_mtx = mat_res.get("lcd_mtx")
     lcd_light_mtx = mat_res.get("lcd_light_mtx") or lcd_mtx
+    mirror_mtx = mat_res.get("mirror_mtx")
 
     for a in items:
+        if a.node_idx in static_nodes:
+            static_items.append(a)
+            continue
+        if a.node_idx in rearcam_nodes:
+            if mirror_mtx:
+                node_force_mats[a.node_idx] = mirror_mtx
+            rearcam_items.append(a)
+            continue
         dk = classify_display_node(kn5, a.node_idx, ac_data=ac_data)
         if not dk and a.role == "DISPLAY_CPIT":
             dk = "LCD"
@@ -585,6 +783,8 @@ def resolve_display_mappings(
         "display_node_kinds": node_kinds,
         "lcd_items": lcd_items,
         "led_items": led_items,
+        "static_items": static_items,
+        "rearcam_items": rearcam_items,
     }
 
 
@@ -598,42 +798,45 @@ def _extract_group_arrays(
     force_material: str | None = None,
     node_force_materials: dict | None = None,
     mat_uv_scales: dict | None = None,
+    mat_uv1_scales: dict | None = None,
     mat_ao_maps: dict | None = None,
     mat_paths_nonlight: dict | None = None,
     mat_paths_redlight: dict | None = None,
     mirror_mat_ids: set | None = None,
     mirror_nodes: set | None = None,
+    mirror_slots: dict | None = None,
     node_z_nudges: dict | None = None,
     display_uv_rect: tuple | None = None,
     display_uv_rects: dict | None = None,
     planar_lcd_uvs: bool = False,
     rpm_led_uvs: dict | None = None,
     display_node_kinds: dict | None = None,
+    graphics_offset=(0.0, 0.0, 0.0),
 ):
     """Collect a list of KN5 MeshAssignments into unified AMS 2 local-space arrays.
 
-    Returns dict(pos, nrm, uv_meb, col, tris, tri_mat, mats, tri_light_kinds) or None if empty.
+    Returns dict(pos, nrm, uv_meb, uv1_meb, col, tris, tri_mat, mats, tri_light_kinds) or None if empty.
     """
-    pos_list, nrm_list, uv_list, col_list, tri_list, mat_list, lk_list = [], [], [], [], [], [], []
+    pos_list, nrm_list, uv_list, uv1_list, col_list, tri_list, mat_list, lk_list = [], [], [], [], [], [], [], []
+    has_any_uv1 = False
     mats = []
     mat_idx_map = {}
 
     piv_off = np.array(pivot_offset_ams2, dtype=np.float64)
     piv_rot = _quat_to_mat3(pivot_quat_xyzw)
     piv_rot_inv = piv_rot.T  # orthonormal inverse
+    led_tex_cache = {}
 
     v_off = 0
     for a in items:
         node = kn5.nodes[a.node_idx]
         if node.num_tris == 0 or node.pos is None:
             continue
-        # World AC positions & normals -> AMS 2 car space (x, y, -z)
+        # World AC positions & normals -> AMS 2 car space via centralized ac_to_ams2_transform
         wp_ac = kn5.world_positions(node).astype(np.float64)
         wn_ac = kn5.world_normals(node).astype(np.float64)
-        p_ams = wp_ac.copy()
-        p_ams[:, 2] *= -1.0
-        n_ams = wn_ac.copy()
-        n_ams[:, 2] *= -1.0
+        p_ams = ac_to_ams2_transform(wp_ac, graphics_offset=graphics_offset)
+        n_ams = ac_to_ams2_transform(wn_ac, is_vector=True)
 
         # Transform into slot's local frame (undo pivot translation & rotation)
         p_loc = (p_ams - piv_off) @ piv_rot_inv.T
@@ -655,14 +858,33 @@ def _extract_group_arrays(
         uv = node.uv.astype(np.float64).copy()
         uv[:, 1] = uv[:, 1] + 1.0
 
-        # Dashboard Motec LCD & RPM/warning shift-LED UV remapping (works in both DISPLAY_CPIT and STEERINGWHEEL_CPIT)
+        # Dashboard Motec LCD & RPM/warning shift-LED UV remapping (works in both DISPLAY_CPIT and STEERINGWHEEL_CPIT).
+        # Always compute planar screen UVs from neutral upright AMS 2 world coordinates (`p_ams`, `n_ams`) rather than
+        # pivot-rotated `p_loc` so steering-wheel displays whose `STEER_HR` dummy is tilted/rotated in AC stay upright!
         dkind = display_node_kinds.get(a.node_idx, "") if display_node_kinds else ""
         is_disp_or_led = bool(dkind) or (a.role == "DISPLAY_CPIT") or bool(rpm_led_uvs and a.node_idx in rpm_led_uvs)
         node_lcd_rect = (display_uv_rects or {}).get(a.node_idx) or display_uv_rect
+        synth_tris = None
         if rpm_led_uvs and a.node_idx in rpm_led_uvs:
-            uv = _map_led_uvs(p_loc, uv, rpm_led_uvs[a.node_idx])
+            disc = _fit_circular_led_disc(kn5, node, p_ams, n_ams, uv, led_tex_cache)
+            if disc is not None:
+                p_ams, n_ams, uv, synth_tris = disc
+                p_loc = (p_ams - piv_off) @ piv_rot_inv.T
+                n_loc = n_ams @ piv_rot_inv.T
+                nl = np.linalg.norm(n_loc, axis=1, keepdims=True)
+                bad_n = nl[:, 0] < 1e-6
+                if bad_n.any():
+                    n_loc[bad_n] = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+                    nl[bad_n] = 1.0
+                n_loc /= nl
+                if node_z_nudges and a.node_idx in node_z_nudges:
+                    n_dir = n_loc.copy()
+                    if float(n_dir[:, 2].mean()) < 0.0:
+                        n_dir = -n_dir
+                    p_loc = p_loc + n_dir * float(node_z_nudges[a.node_idx])
+            uv = _map_led_uvs(p_ams, uv, rpm_led_uvs[a.node_idx])
         elif node_lcd_rect is not None and (dkind == "LCD" or (not dkind and a.role == "DISPLAY_CPIT")):
-            uv = _map_lcd_uvs(p_loc, n_loc, uv, node_lcd_rect, planar_only=planar_lcd_uvs)
+            uv = _map_lcd_uvs(p_ams, n_ams, uv, node_lcd_rect, planar_only=planar_lcd_uvs)
 
         # Live AMS 2 rearview mirror UV mapping (COMMON_MIRROR.dds):
         # Verified on porsche_992_cup: LEFT x>0.35 -> u in [0.50, 0.98], RIGHT x<-0.35 -> u in [0.02, 0.50],
@@ -674,10 +896,11 @@ def _extract_group_arrays(
             y_lo, y_hi = float(p_ams[:, 1].min()), float(p_ams[:, 1].max())
             nx_m = (p_ams[:, 0] - x_lo) / max(x_hi - x_lo, 1e-4)
             ny_m = (y_hi - p_ams[:, 1]) / max(y_hi - y_lo, 1e-4)
-            if cx_m > 0.35:
+            mslot = (mirror_slots or {}).get(a.node_idx, "")
+            if mslot == "MIRROR_L" or (not mslot and cx_m > 0.35):
                 uv[:, 0] = 0.50 + nx_m * 0.48
                 uv[:, 1] = 0.05 + ny_m * 0.90
-            elif cx_m < -0.35:
+            elif mslot == "MIRROR_R" or (not mslot and cx_m < -0.35):
                 uv[:, 0] = 0.02 + nx_m * 0.48
                 uv[:, 1] = 0.05 + ny_m * 0.90
             else:
@@ -703,19 +926,32 @@ def _extract_group_arrays(
                 col[:, :3] = v_c
 
         # Hardware WRAP tiling for repeating micro-pattern detail materials (never scale LCD/LED UVs!)
+        uv1 = uv.copy()
         if not is_mirror_mesh and not is_disp_or_led and mat_uv_scales and a.mat_id in mat_uv_scales:
             uv *= float(mat_uv_scales[a.mat_id])
+            uv1 = uv.copy()
+        elif not is_mirror_mesh and not is_disp_or_led and mat_uv1_scales and a.mat_id in mat_uv1_scales:
+            uv1 = uv * float(mat_uv1_scales[a.mat_id])
+            has_any_uv1 = True
 
-        # Triangles: reflection Z -> -Z reverses winding (0, 1, 2) -> (0, 2, 1).
-        # Verify geometric face normals against vertex normals so mirrored nodes whose local indices
-        # were already pre-flipped (e.g. det < 0 door panels) are NEVER emitted inside-out!
-        t = node.indices.astype(np.int64).reshape(-1, 3)
-        ok = (t[:, 0] < len(p_loc)) & (t[:, 1] < len(p_loc)) & (t[:, 2] < len(p_loc))
-        ok &= (t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])
-        t = t[ok]
-        if not len(t):
-            continue
-        t = t[:, [0, 2, 1]]
+        # Triangles: evaluate det(M) strictly in AC space (before fixed AC -> AMS 2 Z -> -Z reflection)
+        # so mirrored AC nodes (det_ac < 0) never suffer double index inversion (0, 2, 1):
+        #   - det_ac >= 0 (normal AC node): 0 AC flips + 1 Z-reflection flip = 1 net flip.
+        #   - det_ac <  0 (mirrored AC node): 1 AC mirror flip + 1 Z-reflection flip = 0 net flips.
+        if synth_tris is not None:
+            t = synth_tris.copy()
+        else:
+            t = node.indices.astype(np.int64).reshape(-1, 3)
+            ok = (t[:, 0] < len(p_loc)) & (t[:, 1] < len(p_loc)) & (t[:, 2] < len(p_loc))
+            ok &= (t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])
+            t = t[ok]
+            if not len(t):
+                continue
+            det_ac = float(np.linalg.det(node.world_matrix[:3, :3]))
+            needs_ac_flip = det_ac < -1e-9
+            needs_z_flip = True
+            if needs_ac_flip ^ needs_z_flip:
+                t = t[:, [0, 2, 1]]
         e1 = p_loc[t[:, 1]] - p_loc[t[:, 0]]
         e2 = p_loc[t[:, 2]] - p_loc[t[:, 0]]
         fn = np.cross(e1, e2)
@@ -724,7 +960,7 @@ def _extract_group_arrays(
         if valid_f.any():
             fn_u = fn[valid_f] / fn_l[valid_f]
             vn_u = (n_loc[t[valid_f, 0]] + n_loc[t[valid_f, 1]] + n_loc[t[valid_f, 2]]) / 3.0
-            if float(np.mean(np.sum(fn_u * vn_u, axis=1))) < -0.05:
+            if float(np.mean(np.sum(fn_u * vn_u, axis=1))) < -0.25:
                 t = t[:, [0, 2, 1]]
 
         if node_force_materials and a.node_idx in node_force_materials:
@@ -745,6 +981,7 @@ def _extract_group_arrays(
         pos_list.append(p_loc.astype(np.float32))
         nrm_list.append(n_loc.astype(np.float32))
         uv_list.append(uv.astype(np.float32))
+        uv1_list.append(uv1.astype(np.float32))
         col_list.append(col)
         tri_list.append(t + v_off)
         mat_list.append(np.full(len(t), mi, dtype=np.int64))
@@ -753,7 +990,7 @@ def _extract_group_arrays(
 
     if not tri_list:
         return None
-    return {
+    res = {
         "pos": np.concatenate(pos_list, axis=0),
         "nrm": np.concatenate(nrm_list, axis=0),
         "uv_meb": np.concatenate(uv_list, axis=0),
@@ -763,6 +1000,9 @@ def _extract_group_arrays(
         "mats": mats,
         "tri_light_kinds": np.concatenate(lk_list, axis=0),
     }
+    if has_any_uv1:
+        res["uv1_meb"] = np.concatenate(uv1_list, axis=0)
+    return res
 
 
 def partition_assignments(
@@ -845,16 +1085,26 @@ def _split_arrays_by_verts(
         }
         if arrs.get("col") is not None:
             entry["col"] = arrs["col"][used]
+        if arrs.get("uv1_meb") is not None:
+            entry["uv1_meb"] = arrs["uv1_meb"][used]
         out.append(entry)
         pos += cur_step
     return out
 
 
 # ------------------------------------------------------------------ Light ID resolution
-def resolve_light_id(light_kind: str, pos_ams2: np.ndarray, tmpl: BB._Template | None = None):
+def resolve_light_id(light_kind: str, pos_ams2: np.ndarray, tmpl: BB._Template | None = None, donor_light_ids: dict | None = None):
     """Map a semantic light kind -> (light_id, intensity) in AMS 2 TEXCOORD4."""
     if not light_kind:
         return (0.0, 0.0)
+    if donor_light_ids:
+        if light_kind in donor_light_ids:
+            return tuple(float(x) for x in donor_light_ids[light_kind])
+        # Match by category prefix if exact side wasn't recorded
+        prefix = light_kind.split("_")[0]
+        for k, val in donor_light_ids.items():
+            if k.startswith(prefix):
+                return tuple(float(x) for x in val)
     if tmpl is not None and tmpl.lights:
         # Pick donor stream carrying light IDs
         k = next(iter(tmpl.lights))
@@ -889,6 +1139,7 @@ def build_meb_from_arrays(
     role_kind: str = "body",
     corner: str = "",
     template: BB._Template | None = None,
+    donor_light_ids: dict | None = None,
     encrypt_pos: bool = True,
     dyn_env: int = 1,
 ) -> R.Meb:
@@ -901,6 +1152,7 @@ def build_meb_from_arrays(
     pos_in = np.asarray(arrs["pos"], dtype=np.float32)
     nrm_in = np.asarray(arrs["nrm"], dtype=np.float32)
     uv_in = np.asarray(arrs["uv_meb"], dtype=np.float32)
+    uv1_in = np.asarray(arrs["uv1_meb"], dtype=np.float32) if arrs.get("uv1_meb") is not None else None
     tris = np.asarray(arrs["tris"], dtype=np.int64)
     tri_mat = np.asarray(arrs["tri_mat"], dtype=np.int64)
     mats = list(arrs["mats"])
@@ -916,6 +1168,8 @@ def build_meb_from_arrays(
         "uv0": uv_in[c_idx],
         "donor": np.zeros(len(c_idx), dtype=np.int8),
     }
+    if uv1_in is not None:
+        dump["uv1"] = uv1_in[c_idx]
     if tri_lk is not None and role_kind == "lights":
         # Encode light kind ID as float corner attr so vertices with different lamps don't weld together
         uniq_lk, lk_inv = np.unique(tri_lk.astype(str), return_inverse=True)
@@ -941,11 +1195,12 @@ def build_meb_from_arrays(
         nl[bad_n] = 1.0
     nrm /= nl
     uv0 = dump["uv0"][first].astype(np.float64)
+    uv1 = dump["uv1"][first].astype(np.float64) if "uv1" in dump else None
 
     # Lengyel tangents: AMS 2 swaps semantic 4 (TANGENT = +dP/dv = B) and 5 (BINORMAL = +dP/du = T)
     T, B = BB.tangents_np(pos, nrm, uv0, tri_idx.ravel())
 
-    # Light control TEXCOORD4 for lights meshes
+    # Light control TEXCOORD4 for lights meshes (split bilateral merged meshes into L/R electric IDs!)
     tc4_lights = None
     if role_kind == "lights" and uniq_lk is not None:
         tc4_lights = np.zeros((nv, 2), dtype=np.float64)
@@ -956,10 +1211,25 @@ def build_meb_from_arrays(
             sel = vlk == gi
             if not sel.any():
                 continue
-            cent = pos[sel].mean(axis=0)
-            lid, val = resolve_light_id(str(kind_str), cent, template)
-            tc4_lights[sel, 0] = lid
-            tc4_lights[sel, 1] = val
+            k_str = str(kind_str)
+            pts_sel = pos[sel]
+            if k_str.endswith(("_L", "_R")) and pts_sel[:, 0].min() < -0.25 and pts_sel[:, 0].max() > 0.25:
+                sel_l = sel & (pos[:, 0] >= 0.0)
+                sel_r = sel & (pos[:, 0] < 0.0)
+                k_base = k_str[:-2]
+                if sel_l.any():
+                    lid_l, val_l = resolve_light_id(f"{k_base}_L", pos[sel_l].mean(axis=0), template, donor_light_ids=donor_light_ids)
+                    tc4_lights[sel_l, 0] = lid_l
+                    tc4_lights[sel_l, 1] = val_l
+                if sel_r.any():
+                    lid_r, val_r = resolve_light_id(f"{k_base}_R", pos[sel_r].mean(axis=0), template, donor_light_ids=donor_light_ids)
+                    tc4_lights[sel_r, 0] = lid_r
+                    tc4_lights[sel_r, 1] = val_r
+            else:
+                cent = pts_sel.mean(axis=0)
+                lid, val = resolve_light_id(k_str, cent, template, donor_light_ids=donor_light_ids)
+                tc4_lights[sel, 0] = lid
+                tc4_lights[sel, 1] = val
 
     m = R.Meb()
     m.file_name = file_name
@@ -1042,6 +1312,8 @@ def build_meb_from_arrays(
                     m.streams.append(R.Stream(1, 3, 1, tc1.tobytes()))
             else:
                 m.streams.append(R.Stream(1, 3, 0, uv0.astype("<f4").tobytes()))
+                if uv1 is not None:
+                    m.streams.append(R.Stream(1, 3, 1, uv1.astype("<f4").tobytes()))
                 if role_kind in ("body", "windows", "interior", "needle", "steer"):
                     # Include TEXCOORD3 (crumple), TEXCOORD2 (bodywork_carbon / livery / rain), and TEXCOORD4
                     # so bodywork_carbon.fx / bodywork2.fx never read an unbound vertex stream!
@@ -1108,7 +1380,7 @@ def build_lightglows_meb(
 
     for li, lm in enumerate(lamps):
         cx, cy, cz = lm["pos_ams2"]
-        sz = float(np.clip(lm.get("size", 0.22 if is_front else 0.16), 0.08, 0.26))
+        sz = float(np.clip(lm.get("size", 0.11 if is_front else 0.08), 0.03, 0.18))
         lid = float(lm["light_id"])
         inten = float(lm.get("intensity", -3.0))
         if is_front:

@@ -18,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .. import liveries as liveries_mod
 from ..mesh import blend_bridge as BB, donor_layout as L, meb_read as R, meb_write as W
 from . import ac_data as ac_mod, kn5_classify, kn5_decimate, kn5_geometry as G, kn5_hud, kn5_materials, kn5_read, kn5_vhf
 
@@ -32,12 +33,20 @@ def _clean_car_key(name: str) -> str:
     return s[:38]
 
 
-def _build_lamp_flare_specs(kn5, light_items, template=None):
+def _build_lamp_flare_specs(
+    kn5,
+    light_items,
+    template=None,
+    *,
+    graphics_offset=(0.0, 0.0, 0.0),
+    donor_light_ids: dict | None = None,
+    outward_offset_m: float = 0.015,
+):
     """Group classified LIGHTS assignments into front & rear billboard flare descriptors.
 
     If a single KN5 lamp mesh spans both sides of the car (e.g. merged `BRAKE_LIGHTS` / `LIGHTS_DAY`),
-    splits it into left (`x > +0.15`) and right (`x < -0.15`) clusters so flares sit on the actual lamps
-    instead of merging into a single centered flare right in front of the chase camera!
+    splits it into left (`x > +0.15`) and right (`x < -0.15`) clusters and shifts each cluster outward
+    along its averaged face normal by `+outward_offset_m` (`0.015 m`) to avoid lens clipping.
     """
     front, rear = [], []
     by_kind = {}
@@ -46,36 +55,76 @@ def _build_lamp_flare_specs(kn5, light_items, template=None):
             continue
         by_kind.setdefault(a.light_kind, []).append(a)
     for kind, items in by_kind.items():
-        pts = []
+        pts, nrms = [], []
         for a in items:
-            wp = kn5.world_positions(kn5.nodes[a.node_idx])
+            nd = kn5.nodes[a.node_idx]
+            wp = kn5.world_positions(nd)
             if len(wp):
-                p = wp.astype(np.float64).copy()
-                p[:, 2] *= -1.0  # AMS 2 space
+                p = G.ac_to_ams2_transform(wp, graphics_offset=graphics_offset)
                 pts.append(p)
+                wn = kn5.world_normals(nd)
+                if len(wn):
+                    nrms.append(G.ac_to_ams2_transform(wn, is_vector=True))
+                else:
+                    nrms.append(np.zeros_like(p))
         if not pts:
             continue
         all_p = np.concatenate(pts, axis=0)
+        all_n = np.concatenate(nrms, axis=0)
         is_front = kind.startswith(("HEADLIGHT", "DRL"))
-        sz = 0.22 if kind.startswith("HEADLIGHT") else (0.16 if kind.startswith("DRL") else 0.14)
+        fallback_n = np.array([0.0, 0.0, -1.0 if is_front else 1.0], dtype=np.float64)
+
+        def _append_cluster_flares(c_kind: str, mask=None):
+            sub_p = all_p[mask] if mask is not None else all_p
+            sub_n = all_n[mask] if mask is not None else all_n
+            if not len(sub_p):
+                return []
+            ext = np.ptp(sub_p, axis=0)
+            diam = max(float(np.linalg.norm(ext)), 0.02)
+            # Split wide horizontal light bars along X into compact flares following actual lamp geometry
+            if float(ext[0]) > 0.16 and float(ext[0]) > 2.2 * max(float(ext[1]), float(ext[2]), 0.01):
+                sz_bar = float(np.clip(max(float(ext[1]), float(ext[2])) * 0.75, 0.035, 0.075))
+                x_lo, x_hi = float(sub_p[:, 0].min()), float(sub_p[:, 0].max())
+                out = []
+                for qf in (0.18, 0.50, 0.82):
+                    xt = x_lo + qf * (x_hi - x_lo)
+                    band = np.abs(sub_p[:, 0] - xt) <= 0.08
+                    if not band.any():
+                        nearest = int(np.argmin(np.abs(sub_p[:, 0] - xt)))
+                        band = np.zeros(len(sub_p), dtype=bool)
+                        band[nearest] = True
+                    bp = sub_p[band]
+                    bn = sub_n[band]
+                    cent = bp.mean(axis=0)
+                    nv = bn.mean(axis=0)
+                    nl = float(np.linalg.norm(nv))
+                    dir_v = (nv / nl) if nl > 1e-4 else fallback_n
+                    out.append((c_kind, cent + dir_v * float(outward_offset_m), sz_bar))
+                return out
+            sz_c = float(np.clip(diam * 0.45, 0.035, 0.11 if is_front else 0.085))
+            cent = sub_p.mean(axis=0)
+            nv = sub_n.mean(axis=0)
+            nl = float(np.linalg.norm(nv))
+            dir_v = (nv / nl) if nl > 1e-4 else fallback_n
+            return [(c_kind, cent + dir_v * float(outward_offset_m), sz_c)]
 
         # Split bilaterally symmetric lamp meshes into left & right clusters
         clusters = []
         if all_p[:, 0].min() < -0.25 and all_p[:, 0].max() > 0.25:
-            left_p = all_p[all_p[:, 0] > 0.15]
-            right_p = all_p[all_p[:, 0] < -0.15]
-            if len(left_p):
+            left_m = all_p[:, 0] > 0.15
+            right_m = all_p[:, 0] < -0.15
+            if int(left_m.sum()) > 0:
                 k_l = re.sub(r"_[LR]$", "_L", kind) if kind.endswith(("_L", "_R")) else kind
-                clusters.append((k_l, left_p.mean(axis=0)))
-            if len(right_p):
+                clusters.extend(_append_cluster_flares(k_l, left_m))
+            if int(right_m.sum()) > 0:
                 k_r = re.sub(r"_[LR]$", "_R", kind) if kind.endswith(("_L", "_R")) else kind
-                clusters.append((k_r, right_p.mean(axis=0)))
+                clusters.extend(_append_cluster_flares(k_r, right_m))
         if not clusters:
-            clusters.append((kind, all_p.mean(axis=0)))
+            clusters.extend(_append_cluster_flares(kind, None))
 
-        for c_kind, cent in clusters:
-            lid, inten = G.resolve_light_id(c_kind, cent, template)
-            rec = {"pos_ams2": tuple(float(x) for x in cent), "light_id": lid, "intensity": inten, "size": sz, "kind": c_kind}
+        for c_kind, cent, sz_c in clusters:
+            lid, inten = G.resolve_light_id(c_kind, cent, template, donor_light_ids=donor_light_ids)
+            rec = {"pos_ams2": tuple(float(x) for x in cent), "light_id": lid, "intensity": inten, "size": sz_c, "kind": c_kind}
             (front if is_front else rear).append(rec)
     return front, rear
 
@@ -97,6 +146,39 @@ def _write_meb_file(meb: R.Meb, dst: Path) -> dict:
     }
 
 
+def _decimate_lod_arrays(arrs: dict, ratio: float, lod_tag: str) -> dict:
+    """Decimate arrays cleanly for `lodc`/`lodd`, preserving `uv1_meb`, `col`, and `det_sign`."""
+    if ratio >= 0.96 or lod_tag.lower() in ("cpit", "loda", "lodb"):
+        return arrs
+    col = arrs.get("col")
+    uv1 = arrs.get("uv1_meb")
+    res = kn5_decimate.decimate_arrays(
+        arrs["pos"], arrs["nrm"], arrs["uv_meb"], arrs["tris"], arrs["tri_mat"],
+        ratio, arrs.get("tri_light_kinds"), col=col, uv1=uv1, lod_tag=lod_tag,
+    )
+    if uv1 is not None and col is not None:
+        p, n, u, t, tm, tlk, c_out, u1_out = res
+    elif uv1 is not None:
+        p, n, u, t, tm, tlk, u1_out = res
+        c_out = None
+    elif col is not None:
+        p, n, u, t, tm, tlk, c_out = res
+        u1_out = None
+    else:
+        p, n, u, t, tm, tlk = res
+        c_out, u1_out = None, None
+    out = {
+        "pos": p, "nrm": n, "uv_meb": u, "tris": t, "tri_mat": tm,
+        "mats": arrs["mats"], "tri_light_kinds": tlk,
+        "det_sign": arrs.get("det_sign", 1.0),
+    }
+    if c_out is not None:
+        out["col"] = c_out
+    if u1_out is not None:
+        out["uv1_meb"] = u1_out
+    return out
+
+
 def _emit_part_lods(
     kn5,
     items,
@@ -109,112 +191,161 @@ def _emit_part_lods(
     corner: str = "",
     pivot_offset=(0.0, 0.0, 0.0),
     pivot_quat=(0.0, 0.0, 0.0, 1.0),
+    extract_quat=None,
     lod_ratios=(("loda", 1.0), ("lodb", 0.55)),
     with_dmg: bool = True,
     encrypt_pos: bool = False,
     force_material: str | None = None,
     mat_uv_scales: dict | None = None,
+    mat_uv1_scales: dict | None = None,
     mat_ao_maps: dict | None = None,
     mat_paths_nonlight: dict | None = None,
     mat_paths_redlight: dict | None = None,
     mirror_mat_ids: set | None = None,
     mirror_nodes: set | None = None,
+    mirror_slots: dict | None = None,
     node_z_nudges: dict | None = None,
     node_force_materials: dict | None = None,
+    display_uv_rect=None,
+    display_uv_rects: dict | None = None,
+    planar_lcd_uvs: bool = False,
+    rpm_led_uvs: dict | None = None,
+    display_node_kinds: dict | None = None,
+    graphics_offset=(0.0, 0.0, 0.0),
+    donor_light_ids: dict | None = None,
+    lod_distances: list[float] | None = None,
     min_sphere_radius: float = 0.0,
     max_verts: int = G.MAX_VERTS_PER_MEB,
     max_tris: int = G.MAX_TRIS_PER_MEB,
     meb_reports: dict = None,
 ):
-    """Build partitioned LODA..LODB + optional `_dmg` `.meb` files for one logical exterior part.
+    """Build partitioned LODA..LODD + optional `_dmg` `.meb` files for one logical exterior part.
 
-    Returns list of VHF group dicts ready for `kn5_vhf.build_exterior_vhf`.
+    When animated/pivoted parts (`wheel`, `disc`, `caliper`, `steer`) split across multiple `.meb`
+    chunks, groups all split parts under one parent VHF LOD node (`parts`) so exact node names
+    (`WHEEL_LF_LOD0` etc.) and transform pivots are preserved without `_LF1` renames.
     """
     chunks = G.partition_assignments(items, max_verts=max_verts, max_tris=max_tris)
-    vhf_groups = []
+    keep_single_node = role_kind in ("wheel", "disc", "caliper", "steer")
+    extracted_subs = []
+    eff_extract_quat = extract_quat if extract_quat is not None else pivot_quat
     for ci, ch in enumerate(chunks, start=1):
         arrs0 = G._extract_group_arrays(
             kn5, ch, mat_paths,
             pivot_offset_ams2=pivot_offset,
-            pivot_quat_xyzw=pivot_quat,
+            pivot_quat_xyzw=eff_extract_quat,
             force_material=force_material,
             node_force_materials=node_force_materials,
             mat_uv_scales=mat_uv_scales,
+            mat_uv1_scales=mat_uv1_scales,
             mat_ao_maps=mat_ao_maps,
             mat_paths_nonlight=mat_paths_nonlight,
             mat_paths_redlight=mat_paths_redlight,
             mirror_mat_ids=mirror_mat_ids,
             mirror_nodes=mirror_nodes,
+            mirror_slots=mirror_slots,
             node_z_nudges=node_z_nudges,
+            display_uv_rect=display_uv_rect,
+            display_uv_rects=display_uv_rects,
+            planar_lcd_uvs=planar_lcd_uvs,
+            rpm_led_uvs=rpm_led_uvs,
+            display_node_kinds=display_node_kinds,
+            graphics_offset=graphics_offset,
         )
         if arrs0 is None:
             continue
         sub_list = G._split_arrays_by_verts(arrs0, max_verts=max_verts, max_tris=max_tris)
         for si, arrs in enumerate(sub_list, start=1):
-            suffix = "" if (len(chunks) == 1 and len(sub_list) == 1) else f"{ci}" if len(sub_list) == 1 else f"{ci}_{si}"
-            part_stem = f"{base_stem}{suffix}"
-            # Never decimate rims/discs/calipers/windows/lights/steer or modest chunks (<= 25k tris):
-            # prevents melted low-poly rims, popping brake discs, and degenerate LOD clusters.
-            if role_kind in ("wheel", "disc", "caliper", "windows", "lights", "steer") or len(arrs["tris"]) <= 25000:
-                active_lods = (lod_ratios[0],)
-            else:
-                active_lods = lod_ratios
-            lods_meta = []
-            for lod_tag, ratio in active_lods:
-                if ratio < 0.96:
-                    if arrs.get("col") is not None:
-                        p, n, u, t, tm, tlk, c = kn5_decimate.decimate_arrays(
-                            arrs["pos"], arrs["nrm"], arrs["uv_meb"], arrs["tris"], arrs["tri_mat"],
-                            ratio, arrs.get("tri_light_kinds"), col=arrs["col"],
-                        )
-                        lod_arrs = {"pos": p, "nrm": n, "uv_meb": u, "col": c, "tris": t, "tri_mat": tm, "mats": arrs["mats"], "tri_light_kinds": tlk}
-                    else:
-                        p, n, u, t, tm, tlk = kn5_decimate.decimate_arrays(
-                            arrs["pos"], arrs["nrm"], arrs["uv_meb"], arrs["tris"], arrs["tri_mat"],
-                            ratio, arrs.get("tri_light_kinds"),
-                        )
-                        lod_arrs = {"pos": p, "nrm": n, "uv_meb": u, "tris": t, "tri_mat": tm, "mats": arrs["mats"], "tri_light_kinds": tlk}
-                    if len(lod_arrs["tris"]) == 0:
-                        continue
-                else:
-                    lod_arrs = arrs
-                fname = f"{part_stem}_{lod_tag}.meb"
-                meb = G.build_meb_from_arrays(
-                    lod_arrs, fname, f"{part_stem}_{lod_tag}".upper(),
-                    role_kind=role_kind, corner=corner, encrypt_pos=encrypt_pos,
-                )
-                if min_sphere_radius > 0.0 and meb.sphere[3] < min_sphere_radius:
-                    meb.sphere = (meb.sphere[0], meb.sphere[1], meb.sphere[2], float(min_sphere_radius))
-                rel = f"vehicles\\{car_key}\\{fname}"
-                rep = _write_meb_file(meb, veh_dir / fname)
+            extracted_subs.append((ci, si, len(sub_list), arrs))
+
+    total_parts = len(extracted_subs)
+    vhf_groups = []
+    grouped_lods_by_tag = {}
+    uflags = 48 if role_kind in ("lights", "interior") else (32 if role_kind in ("disc", "caliper", "steer") else 112)
+
+    for ci, si, n_sub, arrs in extracted_subs:
+        suffix = "" if total_parts == 1 else (f"{ci}" if n_sub == 1 else f"{ci}_{si}")
+        part_stem = f"{base_stem}{suffix}"
+        if role_kind in ("wheel", "disc", "caliper", "windows", "lights", "steer") or len(arrs["tris"]) <= 25000:
+            active_lods = (lod_ratios[0],)
+        else:
+            active_lods = lod_ratios
+        lods_meta = []
+        for lod_tag, ratio in active_lods:
+            lod_arrs = _decimate_lod_arrays(arrs, ratio, lod_tag)
+            if len(lod_arrs["tris"]) == 0:
+                continue
+            fname = f"{part_stem}_{lod_tag}.meb"
+            meb = G.build_meb_from_arrays(
+                lod_arrs, fname, f"{part_stem}_{lod_tag}".upper(),
+                role_kind=role_kind, corner=corner, donor_light_ids=donor_light_ids, encrypt_pos=encrypt_pos,
+            )
+            if min_sphere_radius > 0.0 and meb.sphere[3] < min_sphere_radius:
+                meb.sphere = (meb.sphere[0], meb.sphere[1], meb.sphere[2], float(min_sphere_radius))
+            rel = f"vehicles\\{car_key}\\{fname}"
+            rep = _write_meb_file(meb, veh_dir / fname)
+            if meb_reports is not None:
+                meb_reports[rel] = rep
+
+            dmg_rel = None
+            if with_dmg:
+                dfname = f"{part_stem}_{lod_tag}_dmg.meb"
+                dmeb = BB.as_dmg(meb, dfname)
+                dmeb.name = f"{part_stem}_{lod_tag}_dmg".upper()
+                dmg_rel = f"vehicles\\{car_key}\\{dfname}"
+                drep = _write_meb_file(dmeb, veh_dir / dfname)
                 if meb_reports is not None:
-                    meb_reports[rel] = rep
+                    meb_reports[dmg_rel] = drep
 
-                dmg_rel = None
-                if with_dmg:
-                    dfname = f"{part_stem}_{lod_tag}_dmg.meb"
-                    dmeb = BB.as_dmg(meb, dfname)
-                    dmeb.name = f"{part_stem}_{lod_tag}_dmg".upper()
-                    dmg_rel = f"vehicles\\{car_key}\\{dfname}"
-                    drep = _write_meb_file(dmeb, veh_dir / dfname)
-                    if meb_reports is not None:
-                        meb_reports[dmg_rel] = drep
+            entry = {
+                "name": f"{part_stem}_{lod_tag}".upper(),
+                "filename": rel,
+                "sphere": tuple(meb.sphere),
+                "dmg_filename": dmg_rel,
+            }
+            lods_meta.append(entry)
+            if keep_single_node:
+                grouped_lods_by_tag.setdefault(lod_tag, []).append(entry)
 
-                lods_meta.append({
-                    "name": f"{part_stem}_{lod_tag}".upper(),
-                    "filename": rel,
-                    "sphere": tuple(meb.sphere),
-                    "dmg_filename": dmg_rel,
+        if lods_meta and not keep_single_node:
+            grp = {
+                "name": f"{part_stem}_LOD0".upper(),
+                "offset": pivot_offset,
+                "quat": pivot_quat,
+                "userflags": uflags,
+                "lods": lods_meta,
+            }
+            if lod_distances:
+                grp["distances"] = lod_distances
+            vhf_groups.append(grp)
+
+    if keep_single_node and grouped_lods_by_tag:
+        merged_lods = []
+        for lod_tag, parts in grouped_lods_by_tag.items():
+            if len(parts) == 1:
+                merged_lods.append(parts[0])
+            else:
+                uni = None
+                for pt in parts:
+                    uni = kn5_vhf._union_sphere(uni, pt["sphere"])
+                merged_lods.append({
+                    "name": f"{base_stem}_{lod_tag}".upper(),
+                    "filename": parts[0]["filename"],
+                    "sphere": uni or parts[0]["sphere"],
+                    "dmg_filename": parts[0].get("dmg_filename"),
+                    "parts": parts,
                 })
-            if lods_meta:
-                uflags = 48 if role_kind in ("lights", "interior") else (32 if role_kind in ("disc", "caliper", "steer") else 112)
-                vhf_groups.append({
-                    "name": f"{part_stem}_LOD0".upper(),
-                    "offset": pivot_offset,
-                    "quat": pivot_quat,
-                    "userflags": uflags,
-                    "lods": lods_meta,
-                })
+        grp = {
+            "name": f"{base_stem}_LOD0".upper(),
+            "offset": pivot_offset,
+            "quat": pivot_quat,
+            "userflags": uflags,
+            "lods": merged_lods,
+        }
+        if lod_distances:
+            grp["distances"] = lod_distances
+        vhf_groups.append(grp)
+
     return vhf_groups
 
 
@@ -263,8 +394,11 @@ def append_ac_lod_mebs(
     corner: str = "",
     pivot_offset=(0.0, 0.0, 0.0),
     pivot_quat=(0.0, 0.0, 0.0, 1.0),
+    extract_quat=None,
     with_dmg: bool = False,
     encrypt_pos: bool = False,
+    graphics_offset=(0.0, 0.0, 0.0),
+    donor_light_ids: dict | None = None,
     min_sphere_radius: float = 0.0,
     meb_reports: dict = None,
     track=None,
@@ -281,6 +415,7 @@ def append_ac_lod_mebs(
         if not l_mat_paths:
             continue
         lod_mirror_nodes = set(getattr(lod_plan, "mirror_nodes", None) or set())
+        lod_mirror_slots = dict(getattr(lod_plan, "mirror_slots", None) or {})
         lod_z_nudges = dict(getattr(lod_plan, "display_z_nudges", None) or {})
         lod_mirror_mats = {ni: lm["mirror_mtx"] for ni in lod_mirror_nodes if lm.get("mirror_mtx")} or None
         chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
@@ -289,15 +424,18 @@ def append_ac_lod_mebs(
             arrs0 = G._extract_group_arrays(
                 lod_kn5, ch, l_mat_paths,
                 pivot_offset_ams2=pivot_offset,
-                pivot_quat_xyzw=pivot_quat,
+                pivot_quat_xyzw=(extract_quat if extract_quat is not None else pivot_quat),
                 node_force_materials=lod_mirror_mats,
                 mat_uv_scales=lm.get("mat_uv_scales"),
+                mat_uv1_scales=lm.get("mat_uv1_scales"),
                 mat_ao_maps=lm.get("mat_ao_maps"),
                 mat_paths_nonlight=lm.get("mat_paths_nonlight"),
                 mat_paths_redlight=lm.get("mat_paths_redlight"),
                 mirror_mat_ids=lm.get("mirror_mat_ids"),
                 mirror_nodes=lod_mirror_nodes,
+                mirror_slots=lod_mirror_slots,
                 node_z_nudges=lod_z_nudges,
+                graphics_offset=graphics_offset,
             )
             if arrs0 is not None and len(arrs0["tris"]) > 0:
                 lod_arrs_list.extend(G._split_arrays_by_verts(arrs0, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB))
@@ -313,7 +451,7 @@ def append_ac_lod_mebs(
             fname = f"{part_prefix}_{lod_tag}.meb"
             meb = G.build_meb_from_arrays(
                 arrs, fname, f"{part_prefix}_{lod_tag}".upper(),
-                role_kind=role_kind, corner=corner, encrypt_pos=encrypt_pos,
+                role_kind=role_kind, corner=corner, donor_light_ids=donor_light_ids, encrypt_pos=encrypt_pos,
             )
             if gi >= len(lod_arrs_list):
                 meb.sphere = loda_meta["sphere"]
@@ -367,14 +505,20 @@ def convert_standalone(
     """Directly convert an AC `.kn5` -> standalone AMS 2 loose mod directory (zero Blender, zero donor)."""
     kp = Path(kn5_path)
     out = Path(out_dir)
-    log(f"reading KN5: {kp}")
-    kn5 = kn5_read.parse_kn5(kp)
     ac_root = Path(ac_dir) if ac_dir else kp.parent
     acd = ac_mod.load_ac_data(ac_root)
     if acd["found_files"]:
         log(f"loaded AC data files: {', '.join(acd['found_files'])}")
+    kp, lod_redirected = ac_mod.resolve_primary_kn5(kp, ac_root, ac_data=acd)
+    if lod_redirected:
+        log(f"redirected primary KN5 via lods.ini [LOD_0] -> {kp.name}")
 
-    plan = kn5_classify.classify_kn5(kn5, ac_data=acd, overrides=overrides)
+    log(f"reading KN5: {kp}")
+    kn5 = kn5_read.parse_kn5(kp)
+    kn5_read.apply_model_replacements(kn5, acd, log=log)
+
+    hud_ov = (overrides or {}).get("hud_overrides")
+    plan = kn5_classify.classify_kn5(kn5, ac_data=acd, overrides=overrides, hud_overrides=hud_ov)
     if abs(plan.ground_y_offset) > 1e-4:
         log(f"grounded KN5 vertical offset ({plan.ground_y_offset:+.3f} m)")
     loaded_lods = load_ac_lods(kp, ac_root, overrides=overrides, ac_data=acd, ground_y_offset=plan.ground_y_offset, log=log)
@@ -389,7 +533,7 @@ def convert_standalone(
     mat_res = kn5_materials.convert_materials(
         kn5, plan, car_key,
         compressed_dds=compressed_dds, max_tex_dim=max_tex_dim, bake_detail=bake_detail,
-        skin_dir=skin_dir, extra_lods=loaded_lods, log=log,
+        skin_dir=skin_dir, extra_lods=loaded_lods, ac_data=acd, log=log,
     )
     for rel, data in mat_res["mtx_files"].items():
         p = out.joinpath(*rel.split("\\"))
@@ -405,17 +549,21 @@ def convert_standalone(
     mat_paths_redlight = mat_res.get("mat_paths_redlight") or {}
     mirror_mat_ids = mat_res.get("mirror_mat_ids") or set()
     mirror_nodes = set(getattr(plan, "mirror_nodes", None) or set())
+    mirror_slots = dict(getattr(plan, "mirror_slots", None) or {})
     mirror_mtx_path = mat_res.get("mirror_mtx")
     mirror_node_mats = {ni: mirror_mtx_path for ni in mirror_nodes if mirror_mtx_path}
     node_z_nudges = dict(getattr(plan, "display_z_nudges", None) or {})
     mat_uv_scales = mat_res.get("mat_uv_scales") or {}
+    mat_uv1_scales = mat_res.get("mat_uv1_scales") or {}
     mat_ao_maps = mat_res.get("mat_ao_maps") or {}
+    graphics_offset = tuple(getattr(plan, "graphics_offset", (0.0, 0.0, 0.0)))
+    lods_distances = acd.get("lods_distances") or None
     meb_reports = {}
     ext_groups = []
     cpit_objs = []
     extra_lod_mats = mat_res.get("extra_lod_mats") or {}
     has_ac_lods = bool(loaded_lods)
-    lod_spec_body = (("loda", 1.0),) if (has_ac_lods or not generate_lods) else (("loda", 1.0), ("lodb", 0.55))
+    lod_spec_body = (("loda", 1.0),) if (has_ac_lods or not generate_lods) else (("loda", 1.0), ("lodc", 0.45), ("lodd", 0.22))
     lod_spec_1 = (("loda", 1.0),)
 
     # --- Exterior bodywork, bonnet, rearwing, wipers, windows, interior ---
@@ -429,23 +577,25 @@ def convert_standalone(
         (plan.by_role.get("BONNET", []), f"{car_key}_bonnet", "body", lod_spec_1, True, lambda p: p.by_role.get("BONNET", [])),
         (plan.by_role.get("REARWING", []), f"{car_key}_rearwing", "body", lod_spec_1, True, lambda p: p.by_role.get("REARWING", [])),
         (plan.by_role.get("WINDOWS_LODA", []), f"{car_key}_windows", "windows", lod_spec_1, False, lambda p: p.by_role.get("WINDOWS_LODA", [])),
-        (int_ext_all, f"{car_key}_interior", "interior", lod_spec_1, False, lambda p: p.by_role.get("INTERIOR_CPIT", []) + p.by_role.get("INTERIOR_LODA", [])),
+        (int_ext_all, f"{car_key}_interior", "interior", lod_spec_1, False, lambda p: p.by_role.get("INTERIOR_CPIT", []) + p.by_role.get("INTERIOR_LODA", []) + p.by_role.get("INTERIOR_LR", [])),
     ):
         if not items:
             continue
         grps = _emit_part_lods(
             kn5, items, mat_paths, stem_tag, car_key, veh_dir,
             role_kind=rkind, lod_ratios=lods_cfg, with_dmg=dmg,
-            encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
-            mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
-            mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
-            node_force_materials=mirror_node_mats or None,
+            encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales,
+            mat_ao_maps=mat_ao_maps, mat_paths_nonlight=mat_paths_nonlight,
+            mirror_mat_ids=mirror_mat_ids, mirror_nodes=mirror_nodes, mirror_slots=mirror_slots,
+            node_z_nudges=node_z_nudges, node_force_materials=mirror_node_mats or None,
+            graphics_offset=graphics_offset, lod_distances=lods_distances if rkind == "body" else None,
             meb_reports=meb_reports,
         )
         if has_ac_lods:
             append_ac_lod_mebs(
                 grps, loaded_lods, extra_lod_mats, getter, stem_tag, car_key, veh_dir,
-                role_kind=rkind, with_dmg=dmg, encrypt_pos=encrypt_pos, meb_reports=meb_reports,
+                role_kind=rkind, with_dmg=dmg, encrypt_pos=encrypt_pos,
+                graphics_offset=graphics_offset, meb_reports=meb_reports,
             )
         ext_groups += grps
 
@@ -455,17 +605,18 @@ def convert_standalone(
         l_grps = _emit_part_lods(
             kn5, light_items, mat_paths, f"{car_key}_lights", car_key, veh_dir,
             role_kind="lights", lod_ratios=lod_spec_1, with_dmg=True,
-            encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
-            mat_paths_redlight=mat_paths_redlight, meb_reports=meb_reports,
+            encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales,
+            mat_ao_maps=mat_ao_maps, mat_paths_redlight=mat_paths_redlight,
+            graphics_offset=graphics_offset, meb_reports=meb_reports,
         )
         if has_ac_lods:
             append_ac_lod_mebs(
                 l_grps, loaded_lods, extra_lod_mats, lambda p: p.by_role.get("LIGHTS", []),
                 f"{car_key}_lights", car_key, veh_dir, role_kind="lights", with_dmg=True,
-                encrypt_pos=encrypt_pos, meb_reports=meb_reports,
+                encrypt_pos=encrypt_pos, graphics_offset=graphics_offset, meb_reports=meb_reports,
             )
         ext_groups += l_grps
-        f_lamps, r_lamps = _build_lamp_flare_specs(kn5, light_items)
+        f_lamps, r_lamps = _build_lamp_flare_specs(kn5, light_items, graphics_offset=graphics_offset)
         for is_f, lamps, tag, quat in (
             (True, f_lamps, "lightglows_f", (-0.707107, 0.0, 0.0, 0.707107)),
             (False, r_lamps, "lightglows_r", (0.707107, 0.0, 0.0, 0.707107)),
@@ -483,14 +634,44 @@ def convert_standalone(
                     "lods": [{"name": f"{car_key}_{tag}_LODA".upper(), "filename": rel, "sphere": tuple(gmeb.sphere)}],
                 })
 
-    # --- Wheels, Wheel Blur, Discs, Calipers (centered on each hub in AMS 2 space) ---
+    # --- Wheels, Wheel Blur, Discs, Calipers (centered on each hub, un-tilting AC static camber/toe) ---
     for corner, ams_c in CORNER_TO_AMS.items():
         hub = plan.wheel_centres_ams2.get(corner, (0.0, 0.33, 0.0))
+        wquat = (getattr(plan, "wheel_quats_ams2", None) or {}).get(corner)
         rim_items = list(plan.by_role.get(f"WHEEL_{corner}", [])) + list(plan.by_role.get(f"TYRE_{corner}", []))
-        blur_items = list(plan.by_role.get(f"WHEEL_BLUR_{corner}", [])) or rim_items
+        wheel_getter = lambda p, c=corner: list(p.by_role.get(f"WHEEL_{c}", [])) + list(p.by_role.get(f"TYRE_{c}", []))
+        if rim_items:
+            w_grps = _emit_part_lods(
+                kn5, rim_items, mat_paths, f"{car_key}_wheel_{ams_c}", car_key, veh_dir,
+                role_kind="wheel", corner=corner, pivot_offset=hub, extract_quat=wquat, lod_ratios=lod_spec_1, with_dmg=False,
+                encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales,
+                mat_ao_maps=mat_ao_maps, mat_paths_nonlight=mat_paths_nonlight,
+                graphics_offset=graphics_offset, min_sphere_radius=0.42, meb_reports=meb_reports,
+            )
+            if has_ac_lods:
+                append_ac_lod_mebs(
+                    w_grps, loaded_lods, extra_lod_mats, wheel_getter, f"{car_key}_wheel_{ams_c}", car_key, veh_dir,
+                    role_kind="wheel", corner=corner, pivot_offset=hub, extract_quat=wquat, with_dmg=False,
+                    encrypt_pos=encrypt_pos, graphics_offset=graphics_offset, min_sphere_radius=0.42, meb_reports=meb_reports,
+                )
+            ext_groups += w_grps
+            # Fix 2: Reuse the exact same solid static 3D wheel .meb in the WHEEL_*_BLUR slot (LODA/LODB)
+            for src_grp in w_grps:
+                blur_lods = []
+                for ld in src_grp.get("lods") or []:
+                    ld_c = dict(ld)
+                    ld_c["name"] = re.sub(rf"(WHEEL_{ams_c})(_LOD[A-D])", r"\1_BLUR\2", ld["name"], flags=re.I)
+                    if ld.get("parts"):
+                        ld_c["parts"] = [
+                            {**pt, "name": re.sub(rf"(WHEEL_{ams_c})", r"\1_BLUR", pt["name"], flags=re.I)}
+                            for pt in ld["parts"]
+                        ]
+                    blur_lods.append(ld_c)
+                blur_grp = dict(src_grp)
+                blur_grp["name"] = f"{car_key}_wheel_{ams_c}_blur_lod0".upper()
+                blur_grp["lods"] = blur_lods
+                ext_groups.append(blur_grp)
         for items, tag, rkind, getter in (
-            (rim_items, f"{car_key}_wheel_{ams_c}", "wheel", lambda p, c=corner: list(p.by_role.get(f"WHEEL_{c}", [])) + list(p.by_role.get(f"TYRE_{c}", []))),
-            (blur_items, f"{car_key}_wheel_{ams_c}_blur", "wheel", lambda p, c=corner: (list(p.by_role.get(f"WHEEL_BLUR_{c}", [])) or list(p.by_role.get(f"WHEEL_{c}", []))) + list(p.by_role.get(f"TYRE_{c}", []))),
             (plan.by_role.get(f"DISC_{corner}", []), f"{car_key}_disc_{ams_c}", "disc", lambda p, c=corner: p.by_role.get(f"DISC_{c}", [])),
             (plan.by_role.get(f"CALIPER_{corner}", []), f"{car_key}_caliper_{ams_c}", "caliper", lambda p, c=corner: p.by_role.get(f"CALIPER_{c}", [])),
         ):
@@ -498,37 +679,39 @@ def convert_standalone(
                 continue
             w_grps = _emit_part_lods(
                 kn5, items, mat_paths, tag, car_key, veh_dir,
-                role_kind=rkind, corner=corner, pivot_offset=hub, lod_ratios=lod_spec_1, with_dmg=False,
-                encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
-                mat_paths_nonlight=mat_paths_nonlight, min_sphere_radius=0.42, meb_reports=meb_reports,
+                role_kind=rkind, corner=corner, pivot_offset=hub, extract_quat=wquat, lod_ratios=lod_spec_1, with_dmg=False,
+                encrypt_pos=encrypt_pos, mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales,
+                mat_ao_maps=mat_ao_maps, mat_paths_nonlight=mat_paths_nonlight,
+                graphics_offset=graphics_offset, min_sphere_radius=0.42, meb_reports=meb_reports,
             )
             if has_ac_lods:
                 append_ac_lod_mebs(
                     w_grps, loaded_lods, extra_lod_mats, getter, tag, car_key, veh_dir,
-                    role_kind=rkind, corner=corner, pivot_offset=hub, with_dmg=False,
-                    encrypt_pos=encrypt_pos, min_sphere_radius=0.42, meb_reports=meb_reports,
+                    role_kind=rkind, corner=corner, pivot_offset=hub, extract_quat=wquat, with_dmg=False,
+                    encrypt_pos=encrypt_pos, graphics_offset=graphics_offset, min_sphere_radius=0.42, meb_reports=meb_reports,
                 )
             ext_groups += w_grps
 
     # --- Steering wheel (exterior LODA + cockpit CPIT) ---
     steer_off, steer_quat = ((0.34, 0.72, -0.30), (0.0, 0.0, 0.0, 1.0))
     if plan.steer_pivot_ac is not None:
-        steer_off, steer_quat = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac)
+        steer_off, steer_quat = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac, graphics_offset=graphics_offset)
     steer_ext = plan.by_role.get("STEERINGWHEEL_LODA") or plan.by_role.get("STEERINGWHEEL_CPIT", [])
     if steer_ext:
         s_grps = _emit_part_lods(
             kn5, steer_ext, mat_paths, f"{car_key}_steeringwheel", car_key, veh_dir,
             role_kind="steer", pivot_offset=steer_off, pivot_quat=steer_quat,
             lod_ratios=lod_spec_1, with_dmg=False, encrypt_pos=encrypt_pos,
-            mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps, mat_paths_nonlight=mat_paths_nonlight,
-            meb_reports=meb_reports,
+            mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales, mat_ao_maps=mat_ao_maps,
+            mat_paths_nonlight=mat_paths_nonlight, graphics_offset=graphics_offset, meb_reports=meb_reports,
         )
         if has_ac_lods:
             append_ac_lod_mebs(
-                s_grps, loaded_lods, extra_lod_mats, lambda p: p.by_role.get("STEERINGWHEEL_LODA") or p.by_role.get("STEERINGWHEEL_CPIT", []),
+                s_grps, loaded_lods, extra_lod_mats,
+                lambda p: p.by_role.get("STEERINGWHEEL_LODA") or p.by_role.get("STEERINGWHEEL_CPIT", []) or p.by_role.get("STEERINGWHEEL_LR", []),
                 f"{car_key}_steeringwheel", car_key, veh_dir,
                 role_kind="steer", pivot_offset=steer_off, pivot_quat=steer_quat,
-                with_dmg=False, encrypt_pos=encrypt_pos, meb_reports=meb_reports,
+                with_dmg=False, encrypt_pos=encrypt_pos, graphics_offset=graphics_offset, meb_reports=meb_reports,
             )
         ext_groups += s_grps
 
@@ -539,6 +722,7 @@ def convert_standalone(
         try:
             custom_hud = kn5_hud.build_custom_ac_hud(
                 kn5, plan, f"display_{car_key}", ac_data=acd, car_key=car_key, skin_dir=skin_dir,
+                donor_has_rearcam=False,
             )
             if custom_hud:
                 for key in ("bgui", "dds"):
@@ -554,6 +738,9 @@ def convert_standalone(
             log(f"warning: custom HUD generation skipped ({e})")
             custom_hud = None
     dm_map = G.resolve_display_mappings(kn5, disp_all_items, custom_hud or G.DEFAULT_MFD_LAYOUT, mat_res, ac_data=acd)
+    for ra in dm_map.get("rearcam_items") or []:
+        mirror_nodes.add(ra.node_idx)
+        mirror_slots.setdefault(ra.node_idx, "center")
     _def_lcd_uv = dm_map["display_uv_rect"]
     _disp_uv_rects = dm_map.get("display_uv_rects")
     _planar_lcd = bool(dm_map.get("custom_hud"))
@@ -565,41 +752,69 @@ def convert_standalone(
     def add_cpit_role(
         items, stem_base, rkind, offset=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0),
         with_dmg=False, force_mat=None, extra_node_mats=None, disp_rect=None, disp_rects=None,
-        planar_lcd=False, led_uvs=None, disp_kinds=None,
+        planar_lcd=False, led_uvs=None, disp_kinds=None, min_sphere_radius=0.0, group_split=False,
+        extract_quat=None,
     ):
         chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
+        subs = []
+        eff_q = extract_quat if extract_quat is not None else quat
         for ci, ch in enumerate(chunks, start=1):
             arrs0 = G._extract_group_arrays(
-                kn5, ch, mat_paths, pivot_offset_ams2=offset, pivot_quat_xyzw=quat,
+                kn5, ch, mat_paths, pivot_offset_ams2=offset, pivot_quat_xyzw=eff_q,
                 force_material=force_mat, node_force_materials=extra_node_mats,
-                mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
+                mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales, mat_ao_maps=mat_ao_maps,
                 mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
-                mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+                mirror_nodes=mirror_nodes, mirror_slots=mirror_slots, node_z_nudges=node_z_nudges,
                 display_uv_rect=disp_rect, display_uv_rects=disp_rects, planar_lcd_uvs=planar_lcd,
-                rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
+                rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds, graphics_offset=graphics_offset,
             )
             if arrs0 is None:
                 continue
             sub_list = G._split_arrays_by_verts(arrs0, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
             for si, arrs in enumerate(sub_list, start=1):
-                suf = "" if (len(chunks) == 1 and len(sub_list) == 1) else f"{ci}" if len(sub_list) == 1 else f"{ci}_{si}"
-                fname = f"{stem_base}{suf}_cpit.meb"
-                meb = G.build_meb_from_arrays(arrs, fname, f"{stem_base}{suf}_cpit".upper(), role_kind=rkind, encrypt_pos=encrypt_pos)
-                rel = f"vehicles\\{car_key}\\{fname}"
-                meb_reports[rel] = _write_meb_file(meb, veh_dir / fname)
-                dmg_rel = None
-                if with_dmg:
-                    dfname = f"{stem_base}{suf}_cpit_dmg.meb"
-                    dmeb = BB.as_dmg(meb, dfname)
-                    dmeb.name = f"{stem_base}{suf}_cpit_dmg".upper()
-                    dmg_rel = f"vehicles\\{car_key}\\{dfname}"
-                    meb_reports[dmg_rel] = _write_meb_file(dmeb, veh_dir / dfname)
-                uflags = 2147483680 if rkind == "needle" else 2147483696
+                subs.append((ci, si, len(sub_list), arrs))
+
+        uflags = 2147483680 if rkind == "needle" else 2147483696
+        part_entries = []
+        for ci, si, n_sub, arrs in subs:
+            suf = "" if len(subs) == 1 else (f"{ci}" if n_sub == 1 else f"{ci}_{si}")
+            fname = f"{stem_base}{suf}_cpit.meb"
+            meb = G.build_meb_from_arrays(arrs, fname, f"{stem_base}{suf}_cpit".upper(), role_kind=rkind, encrypt_pos=encrypt_pos)
+            if min_sphere_radius > 0.0 and meb.sphere[3] < min_sphere_radius:
+                meb.sphere = (meb.sphere[0], meb.sphere[1], meb.sphere[2], float(min_sphere_radius))
+            rel = f"vehicles\\{car_key}\\{fname}"
+            meb_reports[rel] = _write_meb_file(meb, veh_dir / fname)
+            dmg_rel = None
+            if with_dmg:
+                dfname = f"{stem_base}{suf}_cpit_dmg.meb"
+                dmeb = BB.as_dmg(meb, dfname)
+                dmeb.name = f"{stem_base}{suf}_cpit_dmg".upper()
+                dmg_rel = f"vehicles\\{car_key}\\{dfname}"
+                meb_reports[dmg_rel] = _write_meb_file(dmeb, veh_dir / dfname)
+            entry = {
+                "name": f"{stem_base}{suf}_cpit".upper(),
+                "filename": rel, "dmg_filename": dmg_rel,
+                "sphere": tuple(meb.sphere), "offset": offset, "quat": quat,
+                "userflags": uflags,
+            }
+            if group_split:
+                part_entries.append(entry)
+            else:
+                cpit_objs.append(entry)
+        if group_split and part_entries:
+            if len(part_entries) == 1:
+                cpit_objs.append(part_entries[0])
+            else:
+                uni = None
+                for pt in part_entries:
+                    uni = kn5_vhf._union_sphere(uni, pt["sphere"])
                 cpit_objs.append({
-                    "name": f"{stem_base}{suf}_cpit".upper(),
-                    "filename": rel, "dmg_filename": dmg_rel,
-                    "sphere": tuple(meb.sphere), "offset": offset, "quat": quat,
-                    "userflags": uflags,
+                    "name": f"{stem_base}_cpit".upper(),
+                    "filename": part_entries[0]["filename"],
+                    "dmg_filename": part_entries[0].get("dmg_filename"),
+                    "sphere": uni or part_entries[0]["sphere"],
+                    "offset": offset, "quat": quat, "userflags": uflags,
+                    "parts": part_entries,
                 })
 
     if plan.by_role.get("INTERIOR_CPIT"):
@@ -610,7 +825,7 @@ def convert_standalone(
             offset=steer_off, quat=steer_quat,
             extra_node_mats={**mirror_node_mats, **node_force_mats},
             disp_rect=_def_lcd_uv, disp_rects=_disp_uv_rects, planar_lcd=_planar_lcd,
-            led_uvs=led_uv_map, disp_kinds=disp_node_kinds,
+            led_uvs=led_uv_map, disp_kinds=disp_node_kinds, group_split=True,
         )
     if plan.by_role.get("DISPLAY_CPIT"):
         add_cpit_role(
@@ -626,12 +841,37 @@ def convert_standalone(
     if plan.by_role.get("BONNET"):
         add_cpit_role(plan.by_role["BONNET"], f"{car_key}_bonnet", "body", with_dmg=True)
 
+    # Cockpit wheels, wheel blur, discs, calipers (for open-wheel spin & steer in cockpit view)
+    for corner, ams_c in CORNER_TO_AMS.items():
+        hub = plan.wheel_centres_ams2.get(corner, (0.0, 0.33, 0.0))
+        wquat = (getattr(plan, "wheel_quats_ams2", None) or {}).get(corner)
+        rim_cpit = list(plan.by_role.get(f"WHEEL_{corner}", [])) + list(plan.by_role.get(f"TYRE_{corner}", []))
+        if rim_cpit:
+            n_cp_before = len(cpit_objs)
+            add_cpit_role(rim_cpit, f"{car_key}_wheel_{ams_c}", "wheel", offset=hub, extract_quat=wquat, min_sphere_radius=0.42, group_split=True)
+            # Fix 2: Reuse the exact same solid static 3D wheel .meb in the cockpit WHEEL_*_BLUR_CPIT slot
+            for src_obj in list(cpit_objs[n_cp_before:]):
+                b_obj = dict(src_obj)
+                b_obj["name"] = f"{car_key}_wheel_{ams_c}_blur_cpit".upper()
+                if src_obj.get("parts"):
+                    b_obj["parts"] = [
+                        {**pt, "name": re.sub(rf"(WHEEL_{ams_c})", r"\1_BLUR", pt["name"], flags=re.I)}
+                        for pt in src_obj["parts"]
+                    ]
+                cpit_objs.append(b_obj)
+        for c_items, c_stem, c_rk in (
+            (list(plan.by_role.get(f"DISC_{corner}", [])), f"{car_key}_disc_{ams_c}", "disc"),
+            (list(plan.by_role.get(f"CALIPER_{corner}", [])), f"{car_key}_caliper_{ams_c}", "caliper"),
+        ):
+            if c_items:
+                add_cpit_role(c_items, c_stem, c_rk, offset=hub, extract_quat=wquat, min_sphere_radius=0.42, group_split=True)
+
     # Analog gauge needles (`ARROW_*` -> `NEEDLE_*_CPIT`)
     for role, items in sorted(plan.by_role.items()):
         if not role.startswith("NEEDLE_"):
             continue
         pm = plan.needle_pivots_ac.get(role)
-        noff, nquat = G.resolve_needle_pivot_ams2(kn5, items, pm, sibling_pivots=plan.needle_pivots_ac)
+        noff, nquat = G.resolve_needle_pivot_ams2(kn5, items, pm, sibling_pivots=plan.needle_pivots_ac, graphics_offset=graphics_offset)
         stem = f"{car_key}_{role[:-5].lower()}"  # strip _CPIT
         add_cpit_role(items, stem, "needle", offset=noff, quat=nquat)
 
@@ -639,14 +879,28 @@ def convert_standalone(
     ambsh = G.build_ambient_shadow_dds(kn5)
     (veh_dir / f"{car_key}_ambsh.dds").write_bytes(ambsh)
 
-    # --- Write .vhf, _cockpit.vhf, .rcf ---
-    ext_vhf = kn5_vhf.build_exterior_vhf(car_key, ext_groups)
-    cpit_vhf = kn5_vhf.build_cockpit_vhf(car_key, cpit_objs)
-    rcf_xml = kn5_vhf.build_rcf(car_key, display_name, mat_res["paint_mats"])
+    # --- Write .vhf, _cockpit.vhf, .rcf + recomputed bounding spheres + CustomLiveries Overrides XML ---
+    meb_sph = {k.lower(): tuple(v["sphere"]) for k, v in meb_reports.items()}
+    min_pats = {"wheel": 0.42, "disc": 0.42, "caliper": 0.42}
+    ext_vhf, _ = kn5_vhf.recompute_vhf_spheres(kn5_vhf.build_exterior_vhf(car_key, ext_groups), meb_sph, min_radius_by_pattern=min_pats)
+    cpit_vhf, _ = kn5_vhf.recompute_vhf_spheres(kn5_vhf.build_cockpit_vhf(car_key, cpit_objs), meb_sph, min_radius_by_pattern=min_pats)
+    rcf_xml = kn5_vhf.build_rcf(car_key, display_name, mat_res["paint_mats"], liveries=mat_res.get("liveries") or None)
     (veh_dir / f"{car_key}.vhf").write_text(ext_vhf, encoding="utf-8")
     (veh_dir / f"{car_key}_cockpit.vhf").write_text(cpit_vhf, encoding="utf-8")
     (veh_dir / f"{car_key}.rcf").write_text(rcf_xml, encoding="utf-8")
     (veh_dir / f"{car_key}_hr.rcf").write_text(rcf_xml, encoding="utf-8")
+
+    overrides_xml = liveries_mod.build_overrides_xml(
+        car_key,
+        mat_res.get("liveries") or [],
+        has_carbon_layer=bool(mat_res.get("has_carbon_layer")),
+    )
+    ov_dir = out / "Vehicles" / "Textures" / "CustomLiveries" / "Overrides" / car_key
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    stale_ov = ov_dir / f"{car_key}.xml"
+    if stale_ov.is_file():
+        stale_ov.unlink()
+    (ov_dir / f"{car_key}_dist.xml").write_text(overrides_xml, encoding="utf-8")
 
     warns = list(plan.warnings)
     bad_checks = [k for k, v in meb_reports.items() if v["check"] != "OK"]
@@ -709,11 +963,16 @@ def build_for_project(
     from .. import actions, donor as donor_mod
 
     kp = Path(kn5_path)
-    log(f"reading KN5 for project {project.name}: {kp}")
-    kn5 = kn5_read.parse_kn5(kp)
     ac_root = Path(ac_dir) if ac_dir else kp.parent
     acd = ac_mod.load_ac_data(ac_root)
-    plan = kn5_classify.classify_kn5(kn5, ac_data=acd, overrides=overrides)
+    kp, lod_redirected = ac_mod.resolve_primary_kn5(kp, ac_root, ac_data=acd)
+    if lod_redirected:
+        log(f"redirected primary KN5 via lods.ini [LOD_0] -> {kp.name}")
+    log(f"reading KN5 for project {project.name}: {kp}")
+    kn5 = kn5_read.parse_kn5(kp)
+    kn5_read.apply_model_replacements(kn5, acd, log=log)
+    hud_ov = (overrides or {}).get("hud_overrides")
+    plan = kn5_classify.classify_kn5(kn5, ac_data=acd, overrides=overrides, hud_overrides=hud_ov)
 
     # Optionally sync extracted AC dimensions/specs into car.toml
     if apply_specs:
@@ -733,7 +992,7 @@ def build_for_project(
     mat_res = kn5_materials.convert_materials(
         kn5, plan, car_key,
         compressed_dds=compressed_dds, max_tex_dim=max_tex_dim, bake_detail=bake_detail,
-        skin_dir=skin_dir, log=log,
+        skin_dir=skin_dir, ac_data=acd, log=log,
     )
     extra_pak_files = {}  # pak_rel_path -> local file path under assets_dir
     for rel, data in {**mat_res["mtx_files"], **mat_res["dds_files"]}.items():
@@ -790,11 +1049,14 @@ def build_for_project(
     mat_paths_redlight = mat_res.get("mat_paths_redlight") or {}
     mirror_mat_ids = mat_res.get("mirror_mat_ids") or set()
     mirror_nodes = set(getattr(plan, "mirror_nodes", None) or set())
+    mirror_slots = dict(getattr(plan, "mirror_slots", None) or {})
     mirror_mtx_path = mat_res.get("mirror_mtx")
     mirror_node_mats = {ni: mirror_mtx_path for ni in mirror_nodes if mirror_mtx_path}
     node_z_nudges = dict(getattr(plan, "display_z_nudges", None) or {})
     mat_uv_scales = mat_res.get("mat_uv_scales") or {}
+    mat_uv1_scales = mat_res.get("mat_uv1_scales") or {}
     mat_ao_maps = mat_res.get("mat_ao_maps") or {}
+    graphics_offset = tuple(getattr(plan, "graphics_offset", (0.0, 0.0, 0.0)))
 
     def extract_arrs(
         items, *, pivot_offset_ams2=(0.0, 0.0, 0.0), pivot_quat_xyzw=(0.0, 0.0, 0.0, 1.0),
@@ -805,12 +1067,14 @@ def build_for_project(
             kn5, items, mat_paths,
             pivot_offset_ams2=pivot_offset_ams2, pivot_quat_xyzw=pivot_quat_xyzw,
             force_material=force_material, node_force_materials=node_force_materials,
-            mat_uv_scales=mat_uv_scales, mat_ao_maps=mat_ao_maps,
-            mat_paths_nonlight=mat_paths_nonlight, mirror_mat_ids=mirror_mat_ids,
-            mirror_nodes=mirror_nodes, node_z_nudges=node_z_nudges,
+            mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales, mat_ao_maps=mat_ao_maps,
+            mat_paths_nonlight=mat_paths_nonlight, mat_paths_redlight=mat_paths_redlight,
+            mirror_mat_ids=mirror_mat_ids, mirror_nodes=mirror_nodes, mirror_slots=mirror_slots,
+            node_z_nudges=node_z_nudges,
             display_uv_rect=display_uv_rect, display_uv_rects=display_uv_rects,
             planar_lcd_uvs=planar_lcd_uvs, rpm_led_uvs=rpm_led_uvs,
             display_node_kinds=display_node_kinds,
+            graphics_offset=graphics_offset,
         )
 
     def write_slot(st, arrs, role_kind, cpit=False, extra_nodes_target=None, extra_prefix="part",
@@ -846,20 +1110,12 @@ def build_for_project(
                 built_stems.add(child_st)
             elif pinfo["kind"] == "lod" and pinfo["sources"][0] == st:
                 ratio = max(0.35, float(pinfo["ratio"]))
+                m_lod = re.search(r"_(lod[a-d])\b", c_fname, re.I)
+                child_lod_tag = "cpit" if cpit else (m_lod.group(1).lower() if m_lod else "lodb")
                 if role_kind in ("rim", "wheel", "disc", "caliper", "windows", "lights", "steer") or len(sub_list[0]["tris"]) <= 25000:
                     l_arrs = sub_list[0]
-                elif sub_list[0].get("col") is not None:
-                    p, n, u, t, tm, tlk, c = kn5_decimate.decimate_arrays(
-                        sub_list[0]["pos"], sub_list[0]["nrm"], sub_list[0]["uv_meb"],
-                        sub_list[0]["tris"], sub_list[0]["tri_mat"], ratio, sub_list[0].get("tri_light_kinds"), col=sub_list[0]["col"],
-                    )
-                    l_arrs = {"pos": p, "nrm": n, "uv_meb": u, "col": c, "tris": t, "tri_mat": tm, "mats": sub_list[0]["mats"], "tri_light_kinds": tlk}
                 else:
-                    p, n, u, t, tm, tlk = kn5_decimate.decimate_arrays(
-                        sub_list[0]["pos"], sub_list[0]["nrm"], sub_list[0]["uv_meb"],
-                        sub_list[0]["tris"], sub_list[0]["tri_mat"], ratio, sub_list[0].get("tri_light_kinds"),
-                    )
-                    l_arrs = {"pos": p, "nrm": n, "uv_meb": u, "tris": t, "tri_mat": tm, "mats": sub_list[0]["mats"], "tri_light_kinds": tlk}
+                    l_arrs = _decimate_lod_arrays(sub_list[0], ratio, child_lod_tag)
                 lm = G.build_meb_from_arrays(l_arrs, c_fname, c_donor_m.name or child_st.upper(), role_kind=role_kind, corner=corner, template=BB._Template(c_donor_m), encrypt_pos=True)
                 meb_reports[c_path] = _write_meb_file(lm, c_dst)
                 manifest_files[c_path] = str(c_dst.relative_to(out_dir)).replace("\\", "/")
@@ -914,7 +1170,7 @@ def build_for_project(
         write_slot(host_lights, extract_arrs(light_items), "lights",
                    extra_nodes_target=extra_ext_vhf_nodes, extra_prefix="lights")
         ltmpl = BB._Template(parsed[host_lights][1])
-        f_lamps, r_lamps = _build_lamp_flare_specs(kn5, light_items, template=ltmpl)
+        f_lamps, r_lamps = _build_lamp_flare_specs(kn5, light_items, template=ltmpl, graphics_offset=graphics_offset)
         for host_fl, lamps, is_f in ((host_flare_f, f_lamps, True), (host_flare_r, r_lamps, False)):
             if host_fl and lamps:
                 dp, dm, _ = parsed[host_fl]
@@ -926,25 +1182,33 @@ def build_for_project(
                     manifest_files[dp] = str(dst.relative_to(out_dir)).replace("\\", "/")
                     built_stems.add(host_fl)
 
-    # 4. Wheels (Rims, Blur, Discs, Calipers; keep donor skinned Tyres for tyres.py!)
+    # 4. Wheels (Rims, Blur, Discs, Calipers; populate BOTH exterior and cockpit slots)
+    # Fix 2: Always use solid static WHEEL_{corner} in both static and blur slots (never AC RIM_BLUR planes).
     for corner in ("FL", "FR", "RL", "RR"):
         hub = plan.wheel_centres_ams2.get(corner, (0.0, 0.33, 0.0))
+        wquat = (getattr(plan, "wheel_quats_ams2", None) or {}).get(corner) or (0.0, 0.0, 0.0, 1.0)
         for role_key, d_role, is_blur in (
             (f"WHEEL_{corner}", "rim", False),
-            (f"WHEEL_BLUR_{corner}", "rim", True),
+            (f"WHEEL_{corner}", "rim", True),
             (f"DISC_{corner}", "disc", False),
             (f"CALIPER_{corner}", "caliper", False),
         ):
             items = plan.by_role.get(role_key, [])
-            host = pick_host(d_role, cpit=False, corner=corner, blur=is_blur)
-            if items and host:
-                write_slot(host, extract_arrs(items, pivot_offset_ams2=hub), d_role, pivot_off=hub, corner=corner)
+            if not items:
+                continue
+            w_arrs = extract_arrs(items, pivot_offset_ams2=hub, pivot_quat_xyzw=wquat)
+            host_ext = pick_host(d_role, cpit=False, corner=corner, blur=is_blur)
+            if host_ext:
+                write_slot(host_ext, w_arrs, d_role, pivot_off=hub, corner=corner)
+            host_cp = pick_host(d_role, cpit=True, corner=corner, blur=is_blur)
+            if host_cp:
+                write_slot(host_cp, w_arrs, d_role, cpit=True, pivot_off=hub, corner=corner)
 
-    # 5. Interior & Steering wheel & Display (fallback to INTERIOR_CPIT for exterior showroom view!)
+    # 5. Interior & Steering wheel & Display (prefer INTERIOR_CPIT over INTERIOR_LR)
     steer_off, steer_quat = ((0.34, 0.72, -0.30), (0.0, 0.0, 0.0, 1.0))
     if plan.steer_pivot_ac is not None:
-        steer_off, steer_quat = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac)
-    int_ext_items = plan.by_role.get("INTERIOR_LODA") or plan.by_role.get("INTERIOR_CPIT", [])
+        steer_off, steer_quat = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac, graphics_offset=graphics_offset)
+    int_ext_items = plan.by_role.get("INTERIOR_CPIT") or plan.by_role.get("INTERIOR_LODA", [])
     if int_ext_items and host_int_ext:
         write_slot(host_int_ext, extract_arrs(int_ext_items, node_force_materials=mirror_node_mats or None), "interior",
                    extra_nodes_target=extra_ext_vhf_nodes, extra_prefix="int_ext")
@@ -1029,6 +1293,18 @@ def build_for_project(
         meb_reports[dp] = _write_meb_file(cm, dst)
         manifest_files[dp] = str(dst.relative_to(out_dir)).replace("\\", "/")
         collapsed_n += 1
+
+    # Write CustomLiveries Overrides template (`_dist.xml`, matching vanilla AMS 2 so .rcf liveries are not clobbered)
+    ov_rel = f"vehicles\\textures\\customliveries\\overrides\\{car_key}\\{car_key}_dist.xml"
+    ov_xml = liveries_mod.build_overrides_xml(
+        car_key,
+        mat_res.get("liveries") or [],
+        has_carbon_layer=bool(mat_res.get("has_carbon_layer")),
+    )
+    ov_dst = assets_dir.joinpath(*ov_rel.split("\\"))
+    ov_dst.parent.mkdir(parents=True, exist_ok=True)
+    ov_dst.write_text(ov_xml, encoding="utf-8")
+    extra_pak_files[ov_rel] = str(ov_dst.relative_to(out_dir)).replace("\\", "/")
 
     # Save manifests consumed by build.py
     (out_dir / "pak_manifest.json").write_text(json.dumps(manifest_files, indent=1), encoding="utf-8")

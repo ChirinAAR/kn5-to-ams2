@@ -17,15 +17,21 @@ def decimate_arrays(
     target_ratio: float,
     tri_light: np.ndarray | None = None,
     col: np.ndarray | None = None,
+    uv1: np.ndarray | None = None,
+    lod_tag: str = "",
 ):
     """Decimate triangle mesh to roughly `target_ratio` of its original triangle count.
 
     Preserves material boundaries and normal octants (preventing thin-sheet folding and zero-length
     normals), averages positions/normals/UVs/vertex colours per cluster, drops collapsed degenerate
-    triangles, and keeps winding intact.
+    triangles, and keeps winding intact. Never decimates `CPIT`, `LODA`, or `LODB`.
     """
     nt = len(tris)
-    if nt == 0 or target_ratio >= 0.96:
+    if nt == 0 or target_ratio >= 0.96 or lod_tag.lower() in ("cpit", "loda", "lodb"):
+        if uv1 is not None:
+            if col is not None:
+                return pos, nrm, uv, tris, tri_mat, tri_light, col, uv1
+            return pos, nrm, uv, tris, tri_mat, tri_light, uv1
         if col is not None:
             return pos, nrm, uv, tris, tri_mat, tri_light, col
         return pos, nrm, uv, tris, tri_mat, tri_light
@@ -77,6 +83,10 @@ def decimate_arrays(
 
     first, inv, nt_idx, ok, kept = best
     if kept == 0:
+        if uv1 is not None:
+            if col is not None:
+                return pos, nrm, uv, tris, tri_mat, tri_light, col, uv1
+            return pos, nrm, uv, tris, tri_mat, tri_light, uv1
         if col is not None:
             return pos, nrm, uv, tris, tri_mat, tri_light, col
         return pos, nrm, uv, tris, tri_mat, tri_light
@@ -128,8 +138,37 @@ def decimate_arrays(
             nc[:, k] = np.bincount(inv, weights=cc[:, k], minlength=nv_new)
         new_col = np.clip(nc / counts + 0.5, 0, 255).astype(np.uint8)
 
+    new_uv1 = None
+    if uv1 is not None:
+        cu1 = np.asarray(uv1, dtype=np.float64)[c_idx]
+        nu1 = np.zeros((nv_new, 2), dtype=np.float64)
+        for k in range(2):
+            nu1[:, k] = np.bincount(inv, weights=cu1[:, k], minlength=nv_new)
+        new_uv1 = nu1 / counts
+
     # Compact unused vertices (from dropped degenerate triangles)
     used, remap = np.unique(new_tris.ravel(), return_inverse=True)
+    if uv1 is not None:
+        if col is not None:
+            return (
+                new_pos[used].astype(np.float32),
+                new_nrm[used].astype(np.float32),
+                new_uv[used].astype(np.float32),
+                remap.reshape(-1, 3).astype(np.int64),
+                new_mat.astype(np.int64),
+                new_light,
+                new_col[used],
+                new_uv1[used].astype(np.float32),
+            )
+        return (
+            new_pos[used].astype(np.float32),
+            new_nrm[used].astype(np.float32),
+            new_uv[used].astype(np.float32),
+            remap.reshape(-1, 3).astype(np.int64),
+            new_mat.astype(np.int64),
+            new_light,
+            new_uv1[used].astype(np.float32),
+        )
     if col is not None:
         return (
             new_pos[used].astype(np.float32),

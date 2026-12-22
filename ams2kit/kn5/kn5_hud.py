@@ -54,6 +54,7 @@ WIDGET_HASHES = {
     "Position": 0xE66CF0CC,
     "Time": 0x6B54C545,
     "Fuel": 0x41579F07,
+    "FuelDelta": 0x923324E5,
     "FuelLastLap": 0xE9C7EA30,
     "FuelAverageLap": 0x5727B7DF,
     "FuelPressure": 0xB31E79BB,
@@ -61,6 +62,13 @@ WIDGET_HASHES = {
     "WaterPressure": 0x28BCAD56,
     "OilTemp": 0xA7A75CF3,
     "OilPressure": 0x9416BFBC,
+    "GearboxTemp": 0x647F0D9A,
+    "PitSpeedLimit": 0xA1E36020,
+    "TurboBoost": 0x548BB3BA,
+    "KERS": 0x508CE4B4,
+    "KERSDeploymentModeName": 0xB56017E1,
+    "KERSPower": 0xA744D65F,
+    "map": 0x71359523,
     "TyrePressureFL": 0x7D96D2E4,
     "TyrePressureFR": 0xDFF61378,
     "TyrePressureRL": 0x0B77687C,
@@ -76,10 +84,33 @@ WIDGET_HASHES = {
     "TCSetting": 0x9BF955E1,
     "ABSSetting": 0xF4DA8CA5,
     "BrakeBalance_F": 0xE1D10E73,
+    "Brakebalance_F": 0xE1D10E73,
     "Battery": 0x4CBE57AB,
     "AmbientTemp": 0x30FA03BB,
     "Text": 0x5F5D2B52,
     "RPMbarContainer": 0x44FFE075,
+    "TCStateContainer": 0xEB1895BD,
+    "ABSStateContainer": 0xE8AA99D0,
+    "PitLimiterActiveContainer": 0x2766A3C2,
+    "DRSStateContainer": 0x1B46153A,
+    "DRSStateEnabledNow": 0x80D194D4,
+    "DRSStateAvailableNow": 0xEE1B8E90,
+    "DRSStateAvailableNextZone": 0x581D439F,
+    "TyreLockStateContainerFL": 0xFAAD7C71,
+    "TyreLockStateContainerFR": 0xDE2851DD,
+    "TyreLockStateContainerRL": 0x617365BE,
+    "TyreLockStateContainerRR": 0x5565839F,
+    "Layer_Laptime": 0x3BC97727,
+    "Pitlimiter": 0x4663632A,
+    "PITLIMITER": 0x4663632A,
+    "Pitlights": 0x65F84D23,
+    "display_led_lock_fl": 0x2105B723,
+    "display_led_lock_fr": 0x7E9900C4,
+    "display_led_slip_rl": 0xA723A0B1,
+    "FUELLEVELbarContainer": 0x1F5E22ED,
+    "WATERTEMPbarContainer": 0x6E3AFD14,
+    "OILTEMPbarContainer": 0x57979508,
+    "KERSbarContainer": 0xDD580345,
 }
 
 _RPMBAR_HASHES = [
@@ -112,20 +143,48 @@ _STD_FONTS = [
     (84.0, "GUI\\font_arial_bold_60.bfont"),
 ]
 _GEAR_BIG_FONT = (168.0, "GUI\\font_arial_bold_limitedchars_120.bfont")
-_LED_FONT = (45.0, "gui\\font_display_generic_led4.bfont")
+_LED_FONT = (52.0, "GUI\\font_display_generic_7seg.bfont")
+_SEVEN_SEG_CHARS = set("0123456789RNrn:.,-+/ ")
 
 
-def _choose_bfont(target_h_px: float, widget_name: str, ac_font_hint: str = "") -> tuple[str, float]:
+def _choose_bfont(
+    target_h_px: float,
+    widget_name: str,
+    ac_font_hint: str = "",
+    sample_text: str = "",
+) -> tuple[str, float]:
     """Select built-in AMS 2 `.bfont` and uniform scale factor so glyph line height == `target_h_px`."""
     h = max(float(target_h_px), 10.0)
+    needs_alpha = (widget_name in ("Text", "KERSDeploymentModeName")) or any(
+        ch not in _SEVEN_SEG_CHARS for ch in (sample_text or "")
+    )
+    if needs_alpha:
+        best_native, best_path = min(_STD_FONTS, key=lambda pair: abs(pair[0] - h))
+        return best_path, round(max(0.35, min(h / best_native, 3.2)), 3)
+    if any(k in (ac_font_hint or "").lower() for k in ("led", "7seg", "lcd", "dig")) and h >= 16.0:
+        native_h, fpath = _LED_FONT
+        return fpath, round(max(0.35, min(h / native_h, 4.5)), 3)
     if widget_name == "Gear" and h >= 72.0:
         native_h, fpath = _GEAR_BIG_FONT
         return fpath, round(max(0.35, min(h / native_h, 3.0)), 3)
-    if any(k in (ac_font_hint or "") for k in ("led", "7seg", "lcd", "dig")) and h >= 18.0:
-        native_h, fpath = _LED_FONT
-        return fpath, round(max(0.35, min(h / native_h, 4.5)), 3)
     best_native, best_path = min(_STD_FONTS, key=lambda pair: abs(pair[0] - h))
     return best_path, round(max(0.35, min(h / best_native, 3.2)), 3)
+
+
+def _led_sprite_for_rgb(rgb: tuple) -> tuple[str, tuple[int, int, int, int]]:
+    """Map an RGB LED color to AMS 2's built-in radial-glow `display_generic_light7_*.dds` sprite."""
+    r, g, b = (int(v) for v in rgb[:3])
+    if b >= 150 and r < 110 and g < 160:
+        return ("display_generic_light7_blue.dds", (255, 255, 255, 255))
+    if r >= 170 and g < 90 and b < 90:
+        return ("display_generic_light7_red.dds", (255, 255, 255, 255))
+    if g >= 150 and r < 110 and b < 110:
+        return ("display_generic_light7_green.dds", (255, 255, 255, 255))
+    if r >= 170 and g >= 130 and b < 90:
+        return ("display_generic_light7_yellow.dds", (255, 255, 255, 255))
+    if r >= 170 and b >= 140 and g < 110:
+        return ("display_generic_light7_purple.dds", (255, 255, 255, 255))
+    return ("display_generic_light7_white.dds", (255, r, g, b))
 
 
 def _ac_item_to_ams2_widget(item: dict) -> tuple[str, str] | None:
@@ -154,8 +213,14 @@ def _ac_item_to_ams2_widget(item: dict) -> tuple[str, str] | None:
         return ("LapDeltaBest", "+0.12")
     if t in ("CURRENT_LAP", "LAP", "LAPS"):
         return ("Lap", "3")
+    if t in ("LAPS_TOTAL", "TOTAL_LAPS"):
+        return ("LapsTotal", "20")
+    if t in ("POSITION", "POS", "PLACE", "RACE_POS"):
+        return ("Position", "1")
     if t in ("FUEL", "FUEL_LITERS", "FUEL_LEVEL"):
         return ("Fuel", "42.5")
+    if t in ("FUEL_DELTA", "FUEL_EST", "FUEL_LAPS"):
+        return ("FuelDelta", "+1.2")
     if t in ("FUEL_CONS", "FUEL_PER_LAP", "FUEL_LAP"):
         return ("FuelLastLap", "2.4")
     if t in ("FUEL_PRESSURE", "FUEL_PRESS"):
@@ -166,6 +231,23 @@ def _ac_item_to_ams2_widget(item: dict) -> tuple[str, str] | None:
         return ("OilTemp", "98")
     if t in ("OIL_PRESS", "OIL_PRESSURE", "OILP"):
         return ("OilPressure", "5.2")
+    if t in ("GEARBOX_TEMP", "GBOX_TEMP", "TRANS_TEMP"):
+        return ("GearboxTemp", "92")
+    if t in ("TURBO", "BOOST", "TURBO_BOOST", "BOOST_BAR"):
+        return ("TurboBoost", "1.2")
+    if t in ("KERS", "ERS", "KERS_CHARGE", "ERS_CHARGE", "ERS_BATTERY"):
+        return ("KERS", "85")
+    if t in ("KERS_INPUT", "ERS_MODE", "ERS_DEPLOY", "MGU_K_DELIVERY"):
+        return ("KERSDeploymentModeName", "HOTLAP")
+    if t in ("ENGINE_MAP", "MAP", "ECU_MAP", "POWER_MAP"):
+        return ("map", "1")
+    if t in ("PIT_LIMIT", "PIT_SPEED", "PITLIMIT"):
+        return ("PitSpeedLimit", "60")
+    if "BRAKE_TEMP" in t:
+        idx = tyre_n if tyre_n in (0, 1, 2, 3) else (
+            0 if ("LF" in pu or "FL" in pu) else (1 if ("RF" in pu or "FR" in pu) else (2 if ("LR" in pu or "RL" in pu) else 3))
+        )
+        return (["BrakeTempFL", "BrakeTempFR", "BrakeTempRL", "BrakeTempRR"][idx], "420")
     if "PRESSURE" in t or t == "TYRE_PRESSURE":
         idx = tyre_n if tyre_n in (0, 1, 2, 3) else (
             0 if ("LF" in pu or "FL" in pu or "_ET" in pu) else
@@ -174,13 +256,15 @@ def _ac_item_to_ams2_widget(item: dict) -> tuple[str, str] | None:
         )
         return (["TyrePressureFL", "TyrePressureFR", "TyrePressureRL", "TyrePressureRR"][idx], "26.5")
     if "TYRE_TEMP" in t or "TIRE_TEMP" in t:
-        idx = tyre_n if tyre_n in (0, 1, 2, 3) else 0
+        idx = tyre_n if tyre_n in (0, 1, 2, 3) else (
+            0 if ("LF" in pu or "FL" in pu) else (1 if ("RF" in pu or "FR" in pu) else (2 if ("LR" in pu or "RL" in pu) else 3))
+        )
         return (["TyreTempFL", "TyreTempFR", "TyreTempRL", "TyreTempRR"][idx], "82")
     if t in ("TC_LEVEL", "TC", "TRACTION_CONTROL"):
         return ("TCSetting", "3")
     if t in ("ABS_LEVEL", "ABS"):
         return ("ABSSetting", "3")
-    if t in ("BRAKE_BIAS", "BRAKE_BALANCE"):
+    if t in ("BRAKE_BIAS", "BRAKE_BALANCE", "BBAL"):
         return ("BrakeBalance_F", "58")
     if t in ("CLOCK", "TIME", "AMBIENT_TIME"):
         return ("Time", "14:00")
@@ -191,7 +275,24 @@ def _ac_item_to_ams2_widget(item: dict) -> tuple[str, str] | None:
     return None
 
 
-def _pack_widget_base(name: str, wid: int, rect: tuple, *, align_byte: int = 3, is_root: bool = False, opaque_base: bool = True) -> bytes:
+def _pack_widget_base(
+    name: str,
+    wid: int,
+    rect: tuple,
+    *,
+    align_byte: int = 3,
+    is_root: bool = False,
+    layer_state_idx: int = -1,
+) -> bytes:
+    """Pack widget header + 49-byte base block matching official AMS 2 `.bgui` v2.25 binary layout.
+
+    Verified across vanilla `display_ligier_jsp320.bgui`, `display_oreca_07.bgui`, `display_alpine_a110_gt4.bgui`,
+    `display_mclaren_720s_gt3.bgui`, and `display_mclaren_mp48.bgui`:
+      - `base49[24]` = alignment (`0x0F` for `Layer_*`, `2`=center / `3`=left / `6`=right)
+      - `base49[29]` = `0x00`
+      - `base49[36:40]` = `int32 layer_state_idx` (`0, 1, ...` on `Layer_*`, `-1` (`0xFFFFFFFF`) on ALL other widgets,
+        including transparent containers such as `RPMbarContainer`, `TCStateContainer`, `PitLimiterActiveContainer`!)
+    """
     nb = name.encode("latin-1")
     wh = WIDGET_HASHES[name]
     x, y, w, h = (float(v) for v in rect)
@@ -202,17 +303,31 @@ def _pack_widget_base(name: str, wid: int, rect: tuple, *, align_byte: int = 3, 
     if is_root:
         out.extend(bytes([3, 0]) + b"\x00" * 10 + b"\xff\xff\xff\xff\x00" + b"\x00" * 8)
     else:
-        tint = b"\xff\xff\xff\xff" if opaque_base else b"\x00\x00\x00\x00"
-        vis3 = b"\x03" if opaque_base else b"\x00"
-        out.extend(bytes([align_byte, 2, 0, 0, 0]) + vis3 + b"\x00" * 6 + tint + b"\x00\x0d\xd1\x49\xbd\x00\x00\x00\x00")
+        state_bytes = struct.pack("<i", int(layer_state_idx))
+        out.extend(bytes([align_byte, 2, 0, 0, 0, 0]) + b"\x00" * 6 + state_bytes + b"\x00\x0d\xd1\x49\xbd\x00\x00\x00\x00")
     return bytes(out)
 
 
-def _pack_type3(name: str, wid: int, rect: tuple, *, tex_name: str = "", argb: tuple = (0, 255, 255, 255), children_bytes: bytes = b"", num_children: int = 0) -> bytes:
+def _pack_type3(
+    name: str,
+    wid: int,
+    rect: tuple,
+    *,
+    tex_name: str = "",
+    argb: tuple = (0, 255, 255, 255),
+    children_bytes: bytes = b"",
+    num_children: int = 0,
+    layer_state_idx: int = -1,
+) -> bytes:
     a, r, g, b = (int(v) & 0xFF for v in argb)
-    is_group = (tex_name == "" and a == 0)
     out = bytearray(struct.pack("<I", 3))
-    out.extend(_pack_widget_base(name, wid, rect, align_byte=(0x0F if name.startswith("Layer_") else 3), opaque_base=(not is_group)))
+    out.extend(
+        _pack_widget_base(
+            name, wid, rect,
+            align_byte=(0x0F if name.startswith("Layer_") else 3),
+            layer_state_idx=layer_state_idx,
+        )
+    )
     tb = tex_name.encode("latin-1")
     out.extend(struct.pack("<IB", 1, len(tb)))
     out.extend(tb)
@@ -231,7 +346,7 @@ def _pack_type3(name: str, wid: int, rect: tuple, *, tex_name: str = "", argb: t
 def _pack_type4(name: str, wid: int, rect: tuple, *, font_path: str, scale: float, argb: tuple, align_byte: int, sample_text: str) -> bytes:
     a, r, g, b = (int(v) & 0xFF for v in argb)
     out = bytearray(struct.pack("<I", 4))
-    out.extend(_pack_widget_base(name, wid, rect, align_byte=align_byte, opaque_base=True))
+    out.extend(_pack_widget_base(name, wid, rect, align_byte=align_byte, layer_state_idx=-1))
     fb = font_path.encode("latin-1")
     out.append(len(fb))
     out.extend(fb)
@@ -246,6 +361,19 @@ def _pack_type4(name: str, wid: int, rect: tuple, *, font_path: str, scale: floa
     return bytes(out)
 
 
+def _pack_bgui_page(name: str, layer_indices: list[int]) -> bytes:
+    """Serialize one Page entry matching vanilla `display_ligier_jsp320.bgui` / `display_oreca_07.bgui`."""
+    pb = name.encode("latin-1")
+    return (
+        bytes([len(pb)]) + pb
+        + struct.pack("<II", WIDGET_HASHES[name], len(layer_indices))
+        + b"\x00" * 20
+        + b"".join(struct.pack("<I", int(i)) for i in layer_indices)
+        + struct.pack("<II", 0, 0x0E)
+        + b"\x00" * 14
+    )
+
+
 def build_bgui_bytes(
     canvas_w: float,
     canvas_h: float,
@@ -254,12 +382,15 @@ def build_bgui_bytes(
     text_widgets: list,
     led_off_rects: list,
     rpm_steps: list,
+    *,
+    state_led_slots: dict | None = None,
 ) -> bytes:
     """Serialize a complete standalone AMS 2 `.bgui` binary (v2.25, zero external `.bspr` dependencies).
 
     `text_widgets`: `[{'name', 'rect': (x,y,w,h), 'font', 'scale', 'argb': (a,r,g,b), 'align': 2|3|6, 'sample'}]`
     `led_off_rects`: `[(x, y, w, h), ...]` (up to 24 unlit dark LED backing slots)
     `rpm_steps`: `[{'rect': (x,y,w,h), 'argb': (a,r,g,b)}, ...]` (1..64 progressive `RPMbar1..N` steps relative to `RPMbarContainer`)
+    `state_led_slots`: optional dict `{'pit'|'tc'|'abs'|'drs'|'lock': (x, y, w, h)}` emitting live Madness Engine state LEDs
     """
     cw, ch = float(canvas_w), float(canvas_h)
     next_id = 1
@@ -288,7 +419,7 @@ def build_bgui_bytes(
         lid = alloc_id()
         lname = f"display_led_off{idx_l}"
         layer_children_blobs.extend(
-            _pack_type3(lname, lid, lrect, tex_name="", argb=(255, 22, 22, 22))
+            _pack_type3(lname, lid, lrect, tex_name="display_generic_light7_off.dds", argb=(255, 255, 255, 255))
         )
         layer_tree.append((lid, []))
 
@@ -301,7 +432,7 @@ def build_bgui_bytes(
             rid = alloc_id()
             rname = f"RPMbar{idx_r}"
             rpm_blobs.extend(
-                _pack_type3(rname, rid, step["rect"], tex_name="", argb=step["argb"])
+                _pack_type3(rname, rid, step["rect"], tex_name=step.get("tex", ""), argb=step["argb"])
             )
             rpm_sub_tree.append((rid, []))
         layer_children_blobs.extend(
@@ -311,6 +442,96 @@ def build_bgui_bytes(
             )
         )
         layer_tree.append((rc_id, rpm_sub_tree))
+
+    # 3b. Live Secondary State LEDs (Pit Limiter, TC, ABS, DRS, Wheel Lockup)
+    # Match Ferrari 296 GT3 reference: wrap child sprite `(0, 0, w, h)` inside each transparent state container
+    if state_led_slots:
+        if "pit" in state_led_slots:
+            pr = state_led_slots["pit"]
+            pid = alloc_id()
+            pid_c = alloc_id()
+            pit_child = _pack_type3(
+                "PITLIMITER", pid_c, (0.0, 0.0, pr[2], pr[3]),
+                tex_name="display_generic_light7_white.dds", argb=(255, 255, 145, 0),
+            )
+            layer_children_blobs.extend(
+                _pack_type3(
+                    "PitLimiterActiveContainer", pid, pr, tex_name="",
+                    argb=(0, 255, 255, 255), children_bytes=pit_child, num_children=1,
+                )
+            )
+            layer_tree.append((pid, [(pid_c, [])]))
+        if "tc" in state_led_slots:
+            tr = state_led_slots["tc"]
+            tid_s = alloc_id()
+            tid_c = alloc_id()
+            tc_child = _pack_type3(
+                "display_led_slip_rl", tid_c, (0.0, 0.0, tr[2], tr[3]),
+                tex_name="display_generic_light7_blue.dds", argb=(255, 255, 255, 255),
+            )
+            layer_children_blobs.extend(
+                _pack_type3(
+                    "TCStateContainer", tid_s, tr, tex_name="",
+                    argb=(0, 255, 255, 255), children_bytes=tc_child, num_children=1,
+                )
+            )
+            layer_tree.append((tid_s, [(tid_c, [])]))
+        if "abs" in state_led_slots:
+            ar = state_led_slots["abs"]
+            aid_s = alloc_id()
+            aid_c = alloc_id()
+            abs_child = _pack_type3(
+                "Plain", aid_c, (0.0, 0.0, ar[2], ar[3]),
+                tex_name="display_generic_light7_yellow.dds", argb=(255, 255, 255, 255),
+            )
+            layer_children_blobs.extend(
+                _pack_type3(
+                    "ABSStateContainer", aid_s, ar, tex_name="",
+                    argb=(0, 255, 255, 255), children_bytes=abs_child, num_children=1,
+                )
+            )
+            layer_tree.append((aid_s, [(aid_c, [])]))
+        if "drs" in state_led_slots:
+            drs_r = state_led_slots["drs"]
+            did_c = alloc_id()
+            did_av = alloc_id()
+            did_en = alloc_id()
+            drs_children = (
+                _pack_type3(
+                    "DRSStateAvailableNow", did_av, drs_r,
+                    tex_name="display_generic_light7_yellow.dds", argb=(255, 255, 255, 255),
+                )
+                + _pack_type3(
+                    "DRSStateEnabledNow", did_en, drs_r,
+                    tex_name="display_generic_light7_green.dds", argb=(255, 255, 255, 255),
+                )
+            )
+            layer_children_blobs.extend(
+                _pack_type3(
+                    "DRSStateContainer", did_c, (0.0, 0.0, cw, ch), tex_name="",
+                    argb=(0, 255, 255, 255), children_bytes=drs_children, num_children=2,
+                )
+            )
+            layer_tree.append((did_c, [(did_av, []), (did_en, [])]))
+        if "lock" in state_led_slots:
+            lrect = state_led_slots["lock"]
+            for lname_lk, child_nm in (
+                ("TyreLockStateContainerFL", "display_led_lock_fl"),
+                ("TyreLockStateContainerFR", "display_led_lock_fr"),
+            ):
+                lk_id = alloc_id()
+                lk_cid = alloc_id()
+                lk_child = _pack_type3(
+                    child_nm, lk_cid, (0.0, 0.0, lrect[2], lrect[3]),
+                    tex_name="display_generic_light7_red.dds", argb=(255, 255, 255, 255),
+                )
+                layer_children_blobs.extend(
+                    _pack_type3(
+                        lname_lk, lk_id, lrect, tex_name="",
+                        argb=(0, 255, 255, 255), children_bytes=lk_child, num_children=1,
+                    )
+                )
+                layer_tree.append((lk_id, [(lk_cid, [])]))
 
     # 4. Live telemetry Text widgets (`Gear`, `Speed`, `RPM`, `LapTime`, `WaterTemp`, `TyrePressure*`, ...)
     for tw in text_widgets:
@@ -327,40 +548,44 @@ def build_bgui_bytes(
     layer_p1_bytes = _pack_type3(
         "Layer_page1", layer_p1_id, (0.0, 0.0, cw, ch), tex_name="",
         argb=(0, 255, 255, 255), children_bytes=bytes(layer_children_blobs), num_children=len(layer_tree),
+        layer_state_idx=0,
     )
 
-    # Empty `Layer_on` state layer so `ON`/`OFF` headlight state transitions in `motecdisplay.bin` are valid
+    # Empty `Layer_on` state layer (state_idx=1) so `ON`/`OFF` headlight state transitions in `motecdisplay.bin` are valid
     layer_on_id = alloc_id()
     layer_on_bytes = _pack_type3(
         "Layer_on", layer_on_id, (0.0, 0.0, cw, ch), tex_name="",
         argb=(0, 255, 255, 255), children_bytes=b"", num_children=0,
+        layer_state_idx=1,
     )
 
     root_tree = [(layer_p1_id, layer_tree), (layer_on_id, [])]
+    n_pages = 2
 
-    # Build file header + Root Container (2 states: `page1` + `on`; 2 pages: `Page 1` + `On`)
+    # Build file header + Root Container (exact 40-byte extra header `<5f3IfI` verified on all vanilla `.bgui`s)
     out = bytearray()
     out.extend(struct.pack("<fII", 2.25, 0, 1))  # version=2.25, 0 external .bspr, 1 root
     out.extend(struct.pack("<I", 1))             # Type 1: Container
     out.extend(_pack_widget_base("Container", root_id, (0.0, 0.0, cw, ch), is_root=True))
-    out.extend(struct.pack("<6f3IfI", 0.0, 0.0, cw, ch, cw, ch, 0x0F, 2, 2, 1.0, 1))
+    out.extend(struct.pack("<5f3IfI", 0.0, cw, ch, cw, ch, 0x0F, 2, 2, 1.0, 1))
 
-    # States table (2 states: `page1`, `on`)
+    # States table (2 states: `page1` [idx 0], `on` [idx 1])
     out.extend(struct.pack("<I", 2))
     out.extend(b"\x05page1" + struct.pack("<III", WIDGET_HASHES["page1"], 0x11, 0))
     out.extend(b"\x02on" + struct.pack("<III", WIDGET_HASHES["on"], 0x10, 0))
 
-    # Pages table (2 pages: `Page 1`, `On` — matching `display_ligier_jsp320.bgui` structure)
-    out.extend(struct.pack("<II", 1, 2))
-    out.extend(b"\x06Page 1" + struct.pack("<II", WIDGET_HASHES["Page 1"], 1) + b"\x00" * 28 + struct.pack("<I", 0x0E) + b"\x00" * 16)
-    out.extend(b"\x02On" + struct.pack("<II", WIDGET_HASHES["On"], 1) + b"\x00" * 24 + struct.pack("<II", 1, 0) + struct.pack("<I", 0x0E) + b"\x00" * 26)
+    # Pages table (2 pages: `Page 1` -> [0], `On` -> [1], plus 12-byte zero font-styles trailer = 130B exact match)
+    out.extend(struct.pack("<II", 1, n_pages))
+    out.extend(_pack_bgui_page("Page 1", [0]))
+    out.extend(_pack_bgui_page("On", [1]))
+    out.extend(b"\x00" * 12)
 
     # Root children (`Layer_page1`, `Layer_on`)
     out.extend(struct.pack("<I", len(root_tree)))
     out.extend(layer_p1_bytes)
     out.extend(layer_on_bytes)
 
-    # Footer (`24 + 4*n_states` zero bytes + `0x0e` + 18 zero bytes + `1` + recursive widget ID tree)
+    # Footer (`24 + 4*n_pages` zero bytes + `0x0e` + 18 zero bytes + `1` + recursive widget ID tree)
     def _encode_id_tree(nodes: list) -> bytes:
         buf = bytearray(struct.pack("<I", len(nodes)))
         for w_id, sub in nodes:
@@ -368,7 +593,7 @@ def build_bgui_bytes(
             buf.extend(_encode_id_tree(sub))
         return bytes(buf)
 
-    out.extend(b"\x00" * (24 + 4 * 2))
+    out.extend(b"\x00" * (24 + 4 * n_pages))
     out.extend(struct.pack("<I", 0x0E))
     out.extend(b"\x00" * 18)
     out.extend(struct.pack("<I", 1))
@@ -377,7 +602,7 @@ def build_bgui_bytes(
 
 
 def parse_bgui_widgets(raw: bytes) -> list:
-    """Parse widget list from a `.bgui` binary (used by unit tests to verify structural & byte validity)."""
+    """Parse widget list from a v2.25 `.bgui` binary (works on both our generated and vanilla AMS 2 `.bgui` files)."""
     off = 0
     _ver, n_bspr = struct.unpack_from("<fI", raw, off)
     off += 8
@@ -386,12 +611,12 @@ def parse_bgui_widgets(raw: bytes) -> list:
         off += 1 + l
     _n_roots, = struct.unpack_from("<I", raw, off)
     off += 4
-    # Root Container
+    # Root Container (base49 + 40-byte `<5f3IfI` extra header)
     wtype, = struct.unpack_from("<I", raw, off)
     if wtype != 1:
         raise ValueError(f"Expected root Type 1 Container, got {wtype}")
     nl = raw[off + 4]
-    off += 5 + nl + 8 + 16 + 49 + 44
+    off += 5 + nl + 8 + 16 + 49 + 40
     n_states, = struct.unpack_from("<I", raw, off)
     off += 4
     for _ in range(n_states):
@@ -399,14 +624,16 @@ def parse_bgui_widgets(raw: bytes) -> list:
         off += 1 + sl + 12
     _u1, n_pages = struct.unpack_from("<II", raw, off)
     off += 8
-    for pi in range(n_pages):
+    for _pi in range(n_pages):
         pl = raw[off]
-        off += 1 + pl + 8
-        # Scan to `0x0e` page terminator block
-        if pi == 0:
-            off += 28 + 4 + 16
-        else:
-            off += 24 + 8 + 4 + 26
+        off += 1 + pl + 4  # len + name + hash
+        n_layers, = struct.unpack_from("<I", raw, off)
+        off += 4 + 20 + 4 * n_layers + 4 + 4 + 14  # 20B + layer_idxs + u32(0) + u32(0x0E) + 14B
+    # Post-pages table (12 zero bytes when n_font_styles == 0)
+    n_fstyles, = struct.unpack_from("<I", raw, off)
+    if n_fstyles != 0:
+        raise ValueError(f"Font-styles table (count={n_fstyles}) not supported in simple parser")
+    off += 12
 
     found = []
 
@@ -427,7 +654,17 @@ def parse_bgui_widgets(raw: bytes) -> list:
             pos += 16
             base49 = raw[pos:pos + 49]
             pos += 49
-            rec = {"id": wid, "type": wt, "name": nm, "hash": wh, "rect": rect, "align": base49[0]}
+            layer_state_idx, = struct.unpack_from("<i", base49, 36)
+            rec = {
+                "id": wid,
+                "type": wt,
+                "name": nm,
+                "hash": wh,
+                "rect": rect,
+                "align": base49[24],
+                "vis3": base49[29],
+                "layer_state_idx": layer_state_idx,
+            }
             if wt == 3:
                 pos += 4
                 tl = raw[pos]
@@ -457,7 +694,7 @@ def parse_bgui_widgets(raw: bytes) -> list:
         return pos, tree
 
     end_pos, id_tree = _walk(off)
-    footer_start = end_pos + (24 + 4 * n_states) + 4 + 18 + 4
+    footer_start = end_pos + (24 + 4 * n_pages) + 4 + 18 + 4
 
     def _enc(nodes):
         b = bytearray(struct.pack("<I", len(nodes)))
@@ -471,51 +708,24 @@ def parse_bgui_widgets(raw: bytes) -> list:
     return found
 
 
-def build_motec_display_bin(car_key: str) -> bytes:
-    """Build a standalone 1-page `motecdisplay.bin` (`_LCD`, `_LCD_LIGHT`, `ON`, `OFF`, `PAGE1`)."""
-    data = bytes.fromhex(
-        "80000000000000008500000000000000"
-        "e23cdd7f000000000000000000000000"
-        "53726c2b000000000300000000000000"
-        "01000000000000006000000000000000"
-        "01000000000000007000000000000000"
-        "00000000000000000000000000000000"
-        "90000000000000000000003f00000000"
-        "e1ce0f90000000000700000000000000"
-        "5f4c4344005f4c43445f4c4947485400"
-        "676c6f62616c53656c66496c6c756d69"
-        "6e6174696f6e466163746f7200"
-    )
-    relocs = b"".join(struct.pack("<Q", r) for r in (0, 8, 56, 72, 96))
-    enum_pool = b"ON\x00OFF\x00PAGE1\x00"
-    fixups = b"".join(struct.pack("<QQ", f_off, s_off) for f_off, s_off in ((16, 0), (32, 3), (112, 7)))
-    secs = [
-        (cockpit.KIND_RELOC, relocs),
-        (cockpit.KIND_ENUMSTR, enum_pool),
-        (cockpit.KIND_FIXUP, fixups),
-    ]
-    uid = pak_tool.path_uid(f"vehicles\\{(car_key or 'mod').lower()}\\motecdisplay.bin")
-    head = bytearray(0x18)
-    head[:3] = cockpit.MAGIC
-    head[3] = len(secs) + 1
-    struct.pack_into("<Q", head, 8, uid)
-    struct.pack_into("<I", head, 0x10, len(data))
-    head[0x15] = (-len(data)) % 16
+def build_motec_display_bin(car_key: str, *, include_pitlimiter: bool = True) -> bytes:
+    """Build a standalone 5-section Q02 v5 `motecdisplay.bin` via OMVT (`_LCD`, `_LCD_LIGHT`, `ON`, `OFF`, `PAGE1`)."""
+    from ..omvt import motecdisplay as _omvt_motec
 
-    out = bytearray(head)
-    for kind, raw in secs:
-        tag = kind | (((-len(raw)) % 16) << 8)
-        out.extend(struct.pack("<II", len(raw), tag))
-    while len(out) % 16:
-        out.append(0)
-    out.extend(data)
-    for _kind, raw in secs:
-        while len(out) % 16:
-            out.append(0)
-        out.extend(raw)
-    while len(out) % 16:
-        out.append(0)
-    return bytes(out)
+    uid = pak_tool.path_uid(f"vehicles\\{(car_key or 'mod').lower()}\\motecdisplay.bin")
+    ident_hex = struct.pack("<Q", uid).hex()
+    lines = [
+        "[motecdisplay]",
+        f"id = {ident_hex}",
+        "screen = _LCD",
+        "light = _LCD_LIGHT",
+        "globalSelfIlluminationFactor = 0.5",
+        "states = ON OFF",
+        "pages = PAGE1",
+    ]
+    if include_pitlimiter:
+        lines += ["", "[widgets]", "PITLIMITER = 0.5 0.5 0"]
+    return _omvt_motec.pack_bytes("\n".join(lines) + "\n")
 
 
 def _screen_basis_ac(kn5: Kn5File, nodes: list) -> dict:
@@ -703,6 +913,47 @@ def _synthesize_fallback_items_from_kn5_nodes(kn5: Kn5File) -> list:
     return items
 
 
+def _is_racelogic_node(kn5: Kn5File, node_idx: int) -> bool:
+    """True for Racelogic / VBox / lap-timer / delta secondary cockpit screens."""
+    if not (0 <= node_idx < len(kn5.nodes)):
+        return False
+    nd = kn5.nodes[node_idx]
+    mat_u = kn5.materials[nd.mat_id].name.upper() if (0 <= nd.mat_id < len(kn5.materials)) else ""
+    joined = f"{nd.name.upper()} {mat_u}"
+    return any(k in joined for k in ("RACELOGIC", "LAPTIME", "LAP_TIMER", "VBOX", "CHRONO", "AIM_SOLO", "DELTA_BOX"))
+
+
+def _is_rearcam_node(kn5: Kn5File, node_idx: int) -> bool:
+    """True for dedicated rear-view camera monitors (`REARCAM`, `CAM_DISPLAY`, `BACKCAM`, `RVM`)."""
+    if not (0 <= node_idx < len(kn5.nodes)):
+        return False
+    nd = kn5.nodes[node_idx]
+    mat_u = kn5.materials[nd.mat_id].name.upper() if (0 <= nd.mat_id < len(kn5.materials)) else ""
+    joined = f"{nd.name.upper()} {mat_u}"
+    return any(k in joined for k in ("REARCAM", "REAR_CAM", "REARVIEW", "CAM_DISPLAY", "BACKCAM", "RVM", "MIRROR_MON"))
+
+
+def _classify_warn_led_slot(node_name: str, mat_name: str = "", warn_led_kinds: dict | None = None) -> str:
+    """Map an AC `WARN_LED` node to a live Madness Engine state LED slot: `'pit'|'tc'|'abs'|'drs'|'lock'`."""
+    nl = (node_name or "").lower()
+    if warn_led_kinds and nl in warn_led_kinds:
+        k = warn_led_kinds[nl]
+        if k in ("pit", "tc", "abs", "drs", "lock"):
+            return k
+    joined = f"{nl} {(mat_name or '').lower()}"
+    if any(t in joined for t in ("pit", "limit")):
+        return "pit"
+    if any(t in joined for t in ("drs", "flap")):
+        return "drs"
+    if "abs" in joined:
+        return "abs"
+    if any(t in joined for t in ("lock", "slip")):
+        return "lock"
+    if any(t in joined for t in ("tc", "traction")):
+        return "tc"
+    return "pit"
+
+
 def build_custom_ac_hud(
     kn5: Kn5File,
     plan: kn5_classify.ClassificationPlan,
@@ -711,21 +962,70 @@ def build_custom_ac_hud(
     ac_data: dict = None,
     car_key: str = "",
     skin_dir=None,
+    donor_has_rearcam: bool = False,
 ) -> dict | None:
     """Build custom AMS 2 `GUI\\<display_name>.bgui` + `GUI\\<display_name>.dds` + `motecdisplay.bin` from AC KN5."""
     acd = ac_data or {}
     dig = acd.get("digital") or {}
     bg_overrides = getattr(plan, "display_bg_overrides", None) or {}
+    mirror_nodes = set(getattr(plan, "mirror_nodes", None) or ())
+    primary_nodes = set(getattr(plan, "primary_display_nodes", None) or ())
+    secondary_nodes = set(getattr(plan, "secondary_display_nodes", None) or ())
+    hud_cands = getattr(plan, "hud_candidates", None) or []
+    static_override_nodes = {c["node_idx"] for c in hud_cands if (c.get("override") or "").upper() == "STATIC"}
 
     sw_items = plan.by_role.get("STEERINGWHEEL_CPIT", [])
     dash_items = plan.by_role.get("DISPLAY_CPIT", [])
 
-    sw_lcds = [kn5.nodes[a.node_idx] for a in sw_items if kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"]
-    dash_lcds = [kn5.nodes[a.node_idx] for a in dash_items if kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"]
+    sw_lcds = [
+        kn5.nodes[a.node_idx] for a in sw_items
+        if a.node_idx not in mirror_nodes and a.node_idx not in static_override_nodes
+        and kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"
+    ]
+    dash_lcds = [
+        kn5.nodes[a.node_idx] for a in dash_items
+        if a.node_idx not in mirror_nodes and a.node_idx not in static_override_nodes
+        and kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"
+    ]
+
+    # Separate explicit rear-view camera screens vs live Racelogic/secondary telemetry screens vs static panels
+    rearcam_nodes = set()
+    static_display_nodes = set(static_override_nodes)
+    live_secondary_racelogic = set()
+    extra_secondary = {
+        n for n in secondary_nodes
+        if n not in primary_nodes and n not in mirror_nodes and n not in static_override_nodes
+    }
+    if primary_nodes:
+        for nd in list(sw_lcds) + list(dash_lcds):
+            if nd.index not in primary_nodes:
+                extra_secondary.add(nd.index)
+
+    for ni in list(extra_secondary):
+        if _is_rearcam_node(kn5, ni):
+            rearcam_nodes.add(ni)
+        elif _is_racelogic_node(kn5, ni):
+            # Keep Racelogic / lap-timer screens as LIVE dedicated telemetry panels (like vanilla Oreca 07 Layer_Laptime)
+            live_secondary_racelogic.add(ni)
+            extra_secondary.discard(ni)
+        elif donor_has_rearcam:
+            rearcam_nodes.add(ni)
+        else:
+            static_display_nodes.add(ni)
+
+    for nd in list(sw_lcds) + list(dash_lcds):
+        if _is_rearcam_node(kn5, nd.index):
+            rearcam_nodes.add(nd.index)
+
+    excluded_lcd = rearcam_nodes | static_display_nodes
+    sw_lcds = [nd for nd in sw_lcds if nd.index not in excluded_lcd]
+    dash_lcds = [nd for nd in dash_lcds if nd.index not in excluded_lcd]
 
     all_led_nodes = []
     for role_tag, lst in (("SW", sw_items), ("DASH", dash_items)):
         for a in lst:
+            if a.node_idx in mirror_nodes or a.node_idx in static_display_nodes or a.node_idx in rearcam_nodes:
+                continue
             dk = kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd)
             if dk in ("RPM_LED", "WARN_LED"):
                 all_led_nodes.append((role_tag, a.node_idx, kn5.nodes[a.node_idx], dk))
@@ -733,14 +1033,18 @@ def build_custom_ac_hud(
     if not sw_lcds and not dash_lcds and not all_led_nodes:
         return None
 
-    # 1. Cluster LCD meshes into distinct physical screen panels (Steering wheel first, then Dashboard panels)
+    # 1. Cluster LCD meshes into distinct physical screen panels (Steering wheel first, then Main Dash, then Racelogic)
     panels = []
     for grp_tag, lcd_nodes in (("SW", sw_lcds), ("DASH", dash_lcds)):
         clusters = []
         for nd in lcd_nodes:
             c = kn5.world_positions(nd).mean(axis=0)
+            nd_rl = _is_racelogic_node(kn5, nd.index)
             placed = False
             for cl in clusters:
+                cl_rl = _is_racelogic_node(kn5, cl[0].index)
+                if nd_rl != cl_rl:
+                    continue
                 c0 = kn5.world_positions(cl[0]).mean(axis=0)
                 if float(np.linalg.norm(c - c0)) < 0.065:
                     cl.append(nd)
@@ -748,12 +1052,13 @@ def build_custom_ac_hud(
                     break
             if not placed:
                 clusters.append([nd])
-        # Largest screen area first within each group
         for cl in clusters:
             b = _screen_basis_ac(kn5, cl)
-            panels.append({"group": grp_tag, "nodes": cl, "basis": b, "area": b["w_m"] * b["h_m"]})
+            is_rl = any(_is_racelogic_node(kn5, nd.index) or nd.index in live_secondary_racelogic for nd in cl)
+            pkind = "RACELOGIC" if is_rl else ("WHEEL" if grp_tag == "SW" else "MAIN")
+            panels.append({"group": grp_tag, "kind": pkind, "nodes": cl, "basis": b, "area": b["w_m"] * b["h_m"]})
 
-    panels.sort(key=lambda p: (0 if p["group"] == "SW" else 1, -p["area"]))
+    panels.sort(key=lambda p: (0 if p["group"] == "SW" else (2 if p["kind"] == "RACELOGIC" else 1), -p["area"]))
     panels = panels[:3]  # Cap at 3 simultaneous physical screens on 1024x1024 atlas
 
     canvas_w, canvas_h = 1024, 1024
@@ -764,12 +1069,19 @@ def build_custom_ac_hud(
     n_pan = len(panels)
     panel_uv_rects = {}
     if n_pan == 1:
-        band_boxes = [(0, 0, canvas_w, usable_h)]
+        band_slots = [(0, usable_h)]
     elif n_pan == 2:
-        band_boxes = [(0, 0, canvas_w, 450), (0, 462, canvas_w, 450)]
+        band_slots = [(0, 450), (462, 450)]
     else:
-        bh = (usable_h - 16) // max(n_pan, 1)
-        band_boxes = [(0, i * (bh + 8), canvas_w, bh) for i in range(n_pan)]
+        bh_slot = (usable_h - 16) // max(n_pan, 1)
+        band_slots = [(i * (bh_slot + 8), bh_slot) for i in range(n_pan)]
+
+    band_boxes = []
+    for pan, (slot_y, slot_max_h) in zip(panels, band_slots):
+        b_p = pan["basis"]
+        aspect_h = int(round(canvas_w * (b_p["h_m"] / max(b_p["w_m"], 1e-4))))
+        bh_p = max(min(slot_max_h, 224), min(aspect_h, slot_max_h))
+        band_boxes.append((0, slot_y, canvas_w, bh_p))
 
     for pan, (bx, by, bw, bh) in zip(panels, band_boxes):
         pan["px_rect"] = (bx, by, bw, bh)
@@ -841,7 +1153,11 @@ def build_custom_ac_hud(
         best_pi = None
         best_score = 1e9
         for pi, pan in enumerate(panels):
-            if any(nd.name.lower() == par_name for nd in pan["nodes"]):
+            if any(
+                nd.name.lower() == par_name
+                or any(a.name.lower() == par_name for a in kn5.ancestors(nd)[:3])
+                for nd in pan["nodes"]
+            ):
                 best_pi = pi
                 break
             b = pan["basis"]
@@ -907,28 +1223,42 @@ def build_custom_ac_hud(
             rx = cx_px - 0.5 * w_px
             ry = cy_px - 0.5 * h_px
             align_b = 2
+            fpath, fscale = _choose_bfont(h_px, wname, item.get("font") or "", sample_text=sample)
         else:
             rel = pt_world - b["center"]
             u_anc = float(np.clip((float(rel @ b["eu"]) - b["x0"]) / b["w_m"], 0.01, 0.99))
             v_bot = float(np.clip((float(rel @ b["ev"]) - b["y0"]) / b["h_m"], 0.03, 0.99))
             sz_m = float(item.get("size") or 0.014)
-            h_px = max(14.0, min((sz_m / b["h_m"]) * bh * 1.08, bh * 0.65))
-            n_chars = max(len(sample), 2)
-            w_px = max(h_px * (0.85 * n_chars), 36.0)
+            is_strip = (b["w_m"] / max(b["h_m"], 1e-4)) >= 3.0
+            if is_strip:
+                h_cap = 0.64 if wname == "Gear" else 0.56
+                h_px = max(14.0, min((sz_m / b["h_m"]) * bh * 0.78, bh * h_cap))
+            else:
+                h_px = max(14.0, min((sz_m / b["h_m"]) * bh * 0.88, bh * 0.66))
+            fpath, fscale = _choose_bfont(h_px, wname, item.get("font") or "", sample_text=sample)
+            char_ratio = 0.66 if "7seg" in fpath.lower() else 0.60
+            n_eff = max(1.0, sum(0.45 if ch in ".:," else 1.0 for ch in (sample or "0")))
+            max_w = float(bw) * 0.44 if is_strip else float(bw)
+            w_px = min(max_w, max(h_px * char_ratio * n_eff, 36.0))
             x_anc = bx + u_anc * bw
-            ry = max(float(by), (by + v_bot * bh) - h_px * 0.92)
             al = (item.get("align") or "CENTER").upper()
             if al == "LEFT":
                 rx = x_anc
                 align_b = 3
             elif al == "RIGHT":
+                # Avoid Madness Engine ver=7 bitmap align=6 (which shifts text leftward off `x`);
+                # instead center within `[x_anc - w_px, x_anc]` so right edge aligns to `x_anc`.
                 rx = x_anc - w_px
-                align_b = 6
+                align_b = 2
             else:
                 rx = x_anc - 0.5 * w_px
                 align_b = 2
-
-        fpath, fscale = _choose_bfont(h_px, wname, item.get("font") or "")
+            rx = max(float(bx) + 6.0, min(rx, float(bx + bw) - w_px - 6.0))
+            if is_strip and (v_bot >= 0.78 or abs(v_bot - 0.5) <= 0.25):
+                ry = float(by) + 0.5 * (float(bh) - h_px)
+            else:
+                pad_y = max(6.0, float(bh) * (0.12 if is_strip else 0.04))
+                ry = max(float(by) + pad_y, min(float(by) + v_bot * float(bh) - h_px * 0.92, float(by + bh) - h_px - pad_y))
         cr, cg, cb = item.get("color") or (255, 255, 255)
         text_widgets.append({
             "name": wname,
@@ -967,30 +1297,42 @@ def build_custom_ac_hud(
         if pi in panels_with_widgets:
             continue
         bx, by, bw, bh = pan["px_rect"]
-        defaults = [
-            ("Gear", (bx + bw * 0.38, by + bh * 0.24, bw * 0.24, bh * 0.44), 2, (255, 255, 255, 255), "N"),
-            ("Speed", (bx + bw * 0.36, by + bh * 0.70, bw * 0.28, bh * 0.20), 2, (255, 255, 255, 255), "180"),
-            ("RPM", (bx + bw * 0.36, by + bh * 0.05, bw * 0.28, bh * 0.16), 2, (255, 120, 255, 120), "7200"),
-            ("LapTime", (bx + bw * 0.66, by + bh * 0.22, bw * 0.30, bh * 0.16), 6, (255, 255, 255, 255), "1:32.4"),
-            ("LapDeltaBest", (bx + bw * 0.66, by + bh * 0.50, bw * 0.30, bh * 0.16), 6, (255, 80, 235, 120), "-0.15"),
-            ("WaterTemp", (bx + bw * 0.04, by + bh * 0.22, bw * 0.24, bh * 0.16), 3, (255, 255, 255, 255), "86"),
-            ("Fuel", (bx + bw * 0.04, by + bh * 0.50, bw * 0.24, bh * 0.16), 3, (255, 255, 210, 80), "45.0"),
-        ]
+        if pan.get("kind") == "RACELOGIC":
+            defaults = [
+                ("LapTime", (bx + bw * 0.08, by + bh * 0.08, bw * 0.84, bh * 0.30), 2, (255, 255, 255, 255), "1:32.45"),
+                ("LapDeltaBest", (bx + bw * 0.14, by + bh * 0.42, bw * 0.72, bh * 0.28), 2, (255, 80, 240, 120), "-0.15"),
+                ("LapTimeBest", (bx + bw * 0.12, by + bh * 0.72, bw * 0.76, bh * 0.22), 2, (255, 255, 215, 70), "1:31.80"),
+            ]
+        else:
+            defaults = [
+                ("Gear", (bx + bw * 0.38, by + bh * 0.24, bw * 0.24, bh * 0.44), 2, (255, 255, 255, 255), "N"),
+                ("Speed", (bx + bw * 0.36, by + bh * 0.70, bw * 0.28, bh * 0.20), 2, (255, 255, 255, 255), "180"),
+                ("RPM", (bx + bw * 0.36, by + bh * 0.05, bw * 0.28, bh * 0.16), 2, (255, 120, 255, 120), "7200"),
+                ("LapTime", (bx + bw * 0.66, by + bh * 0.22, bw * 0.30, bh * 0.16), 2, (255, 255, 255, 255), "1:32.4"),
+                ("LapDeltaBest", (bx + bw * 0.66, by + bh * 0.50, bw * 0.30, bh * 0.16), 2, (255, 80, 235, 120), "-0.15"),
+                ("WaterTemp", (bx + bw * 0.04, by + bh * 0.22, bw * 0.24, bh * 0.16), 3, (255, 255, 255, 255), "86"),
+                ("Fuel", (bx + bw * 0.04, by + bh * 0.50, bw * 0.24, bh * 0.16), 3, (255, 255, 210, 80), "45.0"),
+            ]
         for wname, rct, alb, argb, smp in defaults:
-            fp, fsc = _choose_bfont(rct[3], wname)
+            fp, fsc = _choose_bfont(rct[3], wname, sample_text=smp)
             text_widgets.append({
                 "name": wname, "rect": tuple(round(v, 2) for v in rct),
                 "font": fp, "scale": fsc, "argb": argb, "align": alb, "sample": smp,
             })
 
-    # 4. Build progressive Shift LED strip (`y = 936..988`) & map 3D RPM/WARN LED nodes synchronously
-    n_slots = 16
+    # 4. Build progressive Shift LED strip (`x=16..756, y=942..982`) & live secondary state LEDs (`x=780..1004`)
+    sw_rpm_cnt = sum(1 for gt, _, _, dk in all_led_nodes if gt == "SW" and dk == "RPM_LED")
+    dash_rpm_cnt = sum(1 for gt, _, _, dk in all_led_nodes if gt == "DASH" and dk == "RPM_LED")
+    max_grp_rpm = max(sw_rpm_cnt, dash_rpm_cnt)
+    n_slots = max(4, min(max_grp_rpm, 16)) if max_grp_rpm > 0 else 16
+    pitch = min(46.0, 740.0 / float(n_slots))
+    sw_px = sh_px = min(40.0, pitch - 4.0)
+    sy = 942.0
     led_off_rects = []
     slot_uvs = []
     slot_colors = []
     for si in range(n_slots):
-        sx = 16.0 + si * 48.0
-        sy, sw_px, sh_px = 936.0, 36.0, 52.0
+        sx = 16.0 + si * pitch
         led_off_rects.append((sx, sy, sw_px, sh_px))
         slot_uvs.append((
             round(sx / canvas_w, 5),
@@ -1006,18 +1348,33 @@ def build_custom_ac_hud(
         else:
             slot_colors.append((255, 24, 20))    # Red
 
-    # Paint unlit dark slots + dim warning LED slot onto background DDS too so unlit areas are clean dark
+    # 5 dedicated live secondary state LED slots (Pit Limiter, TC, ABS, DRS, Wheel Lockup)
+    state_led_slots = {
+        "pit": (780.0, 942.0, 40.0, 40.0),
+        "tc": (826.0, 942.0, 40.0, 40.0),
+        "abs": (872.0, 942.0, 40.0, 40.0),
+        "drs": (918.0, 942.0, 40.0, 40.0),
+        "lock": (964.0, 942.0, 40.0, 40.0),
+    }
+    state_led_uvs = {
+        k: (
+            round(r[0] / canvas_w, 5),
+            round(r[1] / canvas_h, 5),
+            round((r[0] + r[2]) / canvas_w, 5),
+            round((r[1] + r[3]) / canvas_h, 5),
+        )
+        for k, r in state_led_slots.items()
+    }
+
+    # Paint LED strip backing pure black with subtle circular dark unlit pockets (zero grey rectangles!)
     draw_a = ImageDraw.Draw(atlas)
-    for sx, sy, sw_px, sh_px in led_off_rects:
-        draw_a.rectangle([int(sx), int(sy), int(sx + sw_px), int(sy + sh_px)], fill=(18, 18, 20, 255))
-    warn_px = (820.0, 936.0, 44.0, 52.0)
-    draw_a.rectangle([int(warn_px[0]), int(warn_px[1]), int(warn_px[0] + warn_px[2]), int(warn_px[1] + warn_px[3])], fill=(22, 18, 12, 255))
-    warn_uv = (
-        round(warn_px[0] / canvas_w, 5),
-        round(warn_px[1] / canvas_h, 5),
-        round((warn_px[0] + warn_px[2]) / canvas_w, 5),
-        round((warn_px[1] + warn_px[3]) / canvas_h, 5),
-    )
+    draw_a.rectangle([0, 912, canvas_w - 1, canvas_h - 1], fill=(0, 0, 0, 255))
+    for sx, sy, sw_p, sh_p in led_off_rects:
+        pad = 3
+        draw_a.ellipse([int(sx) + pad, int(sy) + pad, int(sx + sw_p) - pad, int(sy + sh_p) - pad], fill=(18, 18, 22, 255))
+    for rx_s, ry_s, rw_s, rh_s in state_led_slots.values():
+        pad = 3
+        draw_a.ellipse([int(rx_s) + pad, int(ry_s) + pad, int(rx_s + rw_s) - pad, int(ry_s + rh_s) - pad], fill=(18, 18, 22, 255))
 
     # Resolve per-LED RPM threshold & color from `digital_instruments.ini` when present
     ini_led_info = {}
@@ -1043,6 +1400,9 @@ def build_custom_ac_hud(
 
     # Map each 3D LED node (separately per group `SW` and `DASH` so both wheel & dash LED rows progress 0..n_slots-1!)
     led_uv_map = {}
+    warn_led_kinds = dig.get("warn_led_kinds") or {}
+    rpm_led_nodes_by_group = {"SW": [], "DASH": []}
+    warn_led_nodes_by_kind = {}
     for grp_tag in ("SW", "DASH"):
         grp_rpm = [(ni, nd) for gt, ni, nd, dk in all_led_nodes if gt == grp_tag and dk == "RPM_LED"]
         grp_warn = [(ni, nd) for gt, ni, nd, dk in all_led_nodes if gt == grp_tag and dk == "WARN_LED"]
@@ -1084,46 +1444,62 @@ def build_custom_ac_hud(
                 elif "RED" in mn_u or "VERMELH" in mn_u:
                     slot_colors[si] = (255, 24, 20)
             led_uv_map[ni] = slot_uvs[si]
+            rpm_led_nodes_by_group[grp_tag].append(nd.name)
 
-        for ni, _nd in grp_warn:
-            led_uv_map[ni] = warn_uv
+        for ni, nd in grp_warn:
+            mat_nm = kn5.materials[nd.mat_id].name if (0 <= nd.mat_id < len(kn5.materials)) else ""
+            wkind = _classify_warn_led_slot(nd.name, mat_nm, warn_led_kinds)
+            led_uv_map[ni] = state_led_uvs[wkind]
+            warn_led_nodes_by_kind.setdefault(wkind, []).append(nd.name)
 
-    # Build 60 progressive `RPMbar1..RPMbar60` steps covering `0 .. rev_max`
-    # Steps below `rev_start` are transparent for shift LEDs (or draw on-screen `RPM_GRAPH` bar segments if present!)
-    total_steps = 60
+    # Build progressive `RPMbar1..N` steps calibrated directly against `rpm_range` in `*_Cockpit.bin`.
+    # Madness Engine sweeps `RPMbar1..N` uniformly across `[ranges] RPMBar = lo hi`.
     rpm_steps = []
-    placed_slots = set()
-    placed_bar_segs = set()
-    n_bar_segs = 24
-    for step_idx in range(total_steps):
-        rpm_here = ((step_idx + 1) / float(total_steps)) * rev_max
-        emitted_this_step = False
-        if rpm_here >= rev_start:
-            frac = min(1.0, (rpm_here - rev_start) / max(rev_end - rev_start, 100.0))
-            target_slot = int(math.floor(frac * (n_slots - 1) + 1e-5))
-            for si in range(target_slot + 1):
-                if si not in placed_slots:
-                    placed_slots.add(si)
-                    cr, cg, cb = slot_colors[si]
-                    rpm_steps.append({"rect": led_off_rects[si], "argb": (255, cr, cg, cb)})
-                    emitted_this_step = True
-                    break
-        # If this step didn't place a new shift LED slot and an on-screen `RPM_GRAPH` bar exists, advance the bar
-        if not emitted_this_step and rpm_graph_bars:
-            bar = rpm_graph_bars[0]
-            bx_b, by_b, bw_b, bh_b = bar["rect"]
-            seg_i = min(n_bar_segs - 1, int(math.floor((step_idx / float(total_steps)) * n_bar_segs)))
-            if seg_i not in placed_bar_segs:
-                placed_bar_segs.add(seg_i)
-                seg_w = bw_b / float(n_bar_segs)
-                cr, cg, cb = (0, 230, 65) if seg_i < 15 else ((255, 205, 0) if seg_i < 20 else (255, 30, 25))
+    if not rpm_graph_bars:
+        for si in range(n_slots):
+            sp_tex, sp_argb = _led_sprite_for_rgb(slot_colors[si])
+            rpm_steps.append({"rect": led_off_rects[si], "argb": sp_argb, "tex": sp_tex})
+        rpm_range_out = (round(float(rev_start), 1), round(float(rev_end), 1))
+    else:
+        bar = rpm_graph_bars[0]
+        bx_b, by_b, bw_b, bh_b = bar["rect"]
+        bar_lo = float(bar.get("rpm_min") or 0.0)
+        if bar_lo <= 0.0 or bar_lo >= rev_start:
+            bar_lo = 0.15 * rev_max
+        lo_span = max(rev_start - bar_lo, 100.0)
+        tot_span = max(rev_end - bar_lo, 200.0)
+        n_bar_segs = 24
+        n_bar_low = max(1, min(n_bar_segs - 4, int(round(n_bar_segs * (lo_span / tot_span)))))
+        seg_w = bw_b / float(n_bar_segs)
+        for seg_i in range(n_bar_low):
+            cr, cg, cb = (0, 230, 65) if seg_i < 15 else ((255, 205, 0) if seg_i < 20 else (255, 30, 25))
+            rpm_steps.append({
+                "rect": (round(bx_b + seg_i * seg_w, 2), round(by_b, 2), round(max(seg_w - 1.5, 2.0), 2), round(bh_b, 2)),
+                "argb": (255, cr, cg, cb),
+                "tex": "",
+            })
+        bar_hi_idx = n_bar_low
+        hi_step = max(1, n_slots // max(1, n_bar_segs - n_bar_low))
+        for si in range(n_slots):
+            sp_tex, sp_argb = _led_sprite_for_rgb(slot_colors[si])
+            rpm_steps.append({"rect": led_off_rects[si], "argb": sp_argb, "tex": sp_tex})
+            if bar_hi_idx < n_bar_segs and (si % hi_step == 0):
+                bcr, bcg, bcb = (0, 230, 65) if bar_hi_idx < 15 else ((255, 205, 0) if bar_hi_idx < 20 else (255, 30, 25))
                 rpm_steps.append({
-                    "rect": (round(bx_b + seg_i * seg_w, 2), round(by_b, 2), round(max(seg_w - 1.5, 2.0), 2), round(bh_b, 2)),
-                    "argb": (255, cr, cg, cb),
+                    "rect": (round(bx_b + bar_hi_idx * seg_w, 2), round(by_b, 2), round(max(seg_w - 1.5, 2.0), 2), round(bh_b, 2)),
+                    "argb": (255, bcr, bcg, bcb),
+                    "tex": "",
                 })
-                emitted_this_step = True
-        if not emitted_this_step:
-            rpm_steps.append({"rect": (0.0, 0.0, 1.0, 1.0), "argb": (0, 255, 255, 255)})
+                bar_hi_idx += 1
+        while bar_hi_idx < n_bar_segs:
+            bcr, bcg, bcb = (0, 230, 65) if bar_hi_idx < 15 else ((255, 205, 0) if bar_hi_idx < 20 else (255, 30, 25))
+            rpm_steps.append({
+                "rect": (round(bx_b + bar_hi_idx * seg_w, 2), round(by_b, 2), round(max(seg_w - 1.5, 2.0), 2), round(bh_b, 2)),
+                "argb": (255, bcr, bcg, bcb),
+                "tex": "",
+            })
+            bar_hi_idx += 1
+        rpm_range_out = (round(float(bar_lo), 1), round(float(rev_end), 1)) if rev_end > bar_lo else (round(float(rev_start), 1), round(float(rev_end), 1))
 
     dds_filename = f"{display_name}.dds"
     rgba_arr = np.asarray(atlas, dtype=np.uint8)
@@ -1131,10 +1507,31 @@ def build_custom_ac_hud(
     bgui_bytes = build_bgui_bytes(
         canvas_w, canvas_h, dds_filename, (0.0, 0.0, float(canvas_w), float(canvas_h)),
         text_widgets, led_off_rects, rpm_steps,
+        state_led_slots=state_led_slots,
     )
-    motec_bytes = build_motec_display_bin(car_key or display_name.replace("display_", ""))
+    eff_car_key = (car_key or display_name.replace("display_", "")).lower()
+    motec_bytes = build_motec_display_bin(eff_car_key)
 
     primary_uv = panels[0]["uv_rect"] if panels else (0.0, 0.0, 1.0, round(usable_h / float(canvas_h), 5))
+    diagnostics = {
+        "display_name": display_name,
+        "car_key": eff_car_key,
+        "panels": [
+            {
+                "group": p["group"],
+                "kind": p["kind"],
+                "nodes": [nd.name for nd in p["nodes"]],
+                "uv_rect": p["uv_rect"],
+            }
+            for p in panels
+        ],
+        "rpm_led_nodes": rpm_led_nodes_by_group,
+        "warn_led_nodes": warn_led_nodes_by_kind,
+        "state_led_slots": sorted(state_led_slots.keys()),
+        "rearcam_nodes": [kn5.nodes[ni].name for ni in sorted(rearcam_nodes)],
+        "static_display_nodes": [kn5.nodes[ni].name for ni in sorted(static_display_nodes)],
+        "widget_names": sorted({w["name"] for w in text_widgets}),
+    }
     return {
         "display_name": display_name,
         "bgui_rel": f"GUI/{display_name}.bgui",
@@ -1146,8 +1543,86 @@ def build_custom_ac_hud(
         "panel_uv_rects": panel_uv_rects,
         "led_uv_map": led_uv_map,
         "rpm_leds": slot_uvs,
-        "warn_leds": [warn_uv],
+        "warn_leds": list(state_led_uvs.values()),
+        "state_led_uvs": state_led_uvs,
         "panel_count": len(panels),
         "widget_count": len(text_widgets),
+        "rpm_range": rpm_range_out,
+        "redline": round(float(rev_max), 1),
+        "rearcam_nodes": sorted(rearcam_nodes),
+        "static_display_nodes": sorted(static_display_nodes),
+        "diagnostics": diagnostics,
         "ac_data": acd,
+    }
+
+
+def compute_display_quad_placement(
+    kn5,
+    plan,
+    ac_data: dict | None = None,
+    graphics_offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> dict | None:
+    """Compute target 3D screen center, bounding radius, and steering-wheel attachment in AMS 2 space.
+
+    Returns `{"pos_ams2": (x, y, z), "radius_m": float, "on_steering_wheel": bool}` or None.
+    """
+    from . import kn5_geometry as G
+
+    mirror_nodes = set(getattr(plan, "mirror_nodes", None) or ())
+    primary_nodes = set(getattr(plan, "primary_display_nodes", None) or ())
+    sw_node_idxs = {a.node_idx for a in plan.by_role.get("STEERINGWHEEL_CPIT", [])}
+    acd = ac_data or {}
+
+    pts_list = []
+    on_steer = False
+
+    # 1. Explicit primary display nodes detected from digital_instruments.ini / classifier
+    for ni in sorted(primary_nodes):
+        if ni in mirror_nodes or ni < 0 or ni >= len(kn5.nodes):
+            continue
+        wp = kn5.world_positions(kn5.nodes[ni])
+        if len(wp):
+            pts_list.append(G.ac_to_ams2_transform(wp, graphics_offset=graphics_offset))
+            if ni in sw_node_idxs:
+                on_steer = True
+
+    # 2. Fallback to DISPLAY_CPIT meshes (excluding mirrors)
+    if not pts_list:
+        for a in plan.by_role.get("DISPLAY_CPIT", []):
+            if a.node_idx in mirror_nodes:
+                continue
+            wp = kn5.world_positions(kn5.nodes[a.node_idx])
+            if len(wp):
+                pts_list.append(G.ac_to_ams2_transform(wp, graphics_offset=graphics_offset))
+
+    # 3. Fallback to LCD nodes inside STEERINGWHEEL_CPIT
+    if not pts_list:
+        for a in plan.by_role.get("STEERINGWHEEL_CPIT", []):
+            if a.node_idx in mirror_nodes:
+                continue
+            if kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD":
+                wp = kn5.world_positions(kn5.nodes[a.node_idx])
+                if len(wp):
+                    pts_list.append(G.ac_to_ams2_transform(wp, graphics_offset=graphics_offset))
+                    on_steer = True
+
+    # 4. Last fallback: STEER_HR pivot (e.g. formula wheel display)
+    if not pts_list and getattr(plan, "steer_pivot_ac", None) is not None:
+        soff, _ = G.ac_matrix_to_ams2_pose(plan.steer_pivot_ac, graphics_offset=graphics_offset)
+        return {
+            "pos_ams2": (float(soff[0]), float(soff[1]) + 0.02, float(soff[2])),
+            "radius_m": 0.075,
+            "on_steering_wheel": True,
+        }
+
+    if not pts_list:
+        return None
+    all_p = np.concatenate(pts_list, axis=0)
+    cent = all_p.mean(axis=0)
+    dists = np.linalg.norm(all_p - cent, axis=1)
+    rad = float(np.percentile(dists, 95)) if len(dists) else 0.08
+    return {
+        "pos_ams2": (float(cent[0]), float(cent[1]), float(cent[2])),
+        "radius_m": max(0.02, min(rad, 0.30)),
+        "on_steering_wheel": on_steer,
     }

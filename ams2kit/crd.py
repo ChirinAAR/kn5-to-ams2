@@ -79,6 +79,67 @@ def crd_consistency(text):
     return sorted(own - present)
 
 
+def validate_crd_cockpit_link(crd_text: str, cockpit_bin_bytes: bytes, car_key: str) -> list[str]:
+    """Verify `.crd` <-> `*_cockpit.bin` linkage, UID, VHF target, XLASTID, and seat limits."""
+    import math
+    from . import cockpit as _cockpit
+    from . import pak_tool as _pak
+
+    issues: list[str] = []
+    missing = crd_consistency(crd_text)
+    if missing:
+        issues.append(f"crd_missing_props: {','.join(missing)}")
+
+    props = dict(re.findall(r'<prop name="([^"]+)" data="([^"]*)"', crd_text))
+    xid = props.get("XLASTID")
+    if xid is None or not str(xid).strip().lstrip("-").isdigit():
+        issues.append(f"invalid_xlastid: {xid!r}")
+
+    cp_prop = props.get("Cockpit properties") or ""
+    if not cp_prop:
+        issues.append("missing_cockpit_properties_in_crd")
+
+    try:
+        cb = _cockpit.parse(cockpit_bin_bytes)
+    except Exception as exc:
+        issues.append(f"invalid_cockpit_bin: {exc}")
+        return issues
+
+    key_l = (car_key or "").lower()
+    if cp_prop and key_l:
+        cp_file = cp_prop if cp_prop.lower().endswith(".bin") else f"{cp_prop}.bin"
+        expected_uids = {
+            _pak.path_uid(f"vehicles\\{key_l}\\{cp_prop.lower()}"),
+            _pak.path_uid(f"vehicles\\{key_l}\\{cp_file.lower()}"),
+        }
+        if cb.uid not in expected_uids:
+            issues.append(f"cockpit_bin_uid_mismatch: got {cb.uid:#018x}, crd={cp_prop!r}")
+
+    vhf = cb.get_string(_cockpit.F_COCKPIT_VHF) or ""
+    if not vhf or not vhf.lower().endswith(".vhf"):
+        issues.append(f"invalid_cockpit_vhf_ref: {vhf!r}")
+    elif key_l and key_l not in vhf.lower():
+        issues.append(f"cockpit_vhf_car_mismatch: {vhf!r} missing {car_key!r}")
+
+    limits = cb.get_seat_limits()
+    if limits is not None:
+        for fname in ("vert_limit", "long_min", "long_max", "neutral", "max_range"):
+            if not math.isfinite(limits[fname]):
+                issues.append(f"seat_limit_nonfinite:{fname}")
+        if limits["long_max"] <= limits["long_min"]:
+            issues.append(f"seat_long_inverted:{limits['long_min']}..{limits['long_max']}")
+        if limits["long_min"] > -0.15 + 1e-6 or limits["long_max"] < 0.15 - 1e-6:
+            issues.append(f"seat_long_too_narrow:{limits['long_min']}..{limits['long_max']}")
+        if limits["vert_limit"] < 0.10 - 1e-6:
+            issues.append(f"seat_vert_too_narrow:{limits['vert_limit']}")
+        if limits["max_range"] <= 0.0:
+            issues.append(f"seat_max_range_nonpositive:{limits['max_range']}")
+        if limits.get("adjustable") == 0:
+            issues.append("seat_adjust_flag_disabled")
+
+    return issues
+
+
 def driveline(donor_record, project):
     group = project.cfg["powertrain"].get("driveline")
     if group:   # any driveline group the game defines; the donor's otherwise

@@ -17,6 +17,7 @@ Format (docs/10): a serialized C++ struct with a pointer-relocation table.
 The game loads the cockpit model from `<car folder>\\` + the string at data+0x10
 (`Camaro_SS_Cockpit.vhf`). If that model is missing, the game crashes when the car loads.
 """
+import math
 import re
 import struct
 
@@ -31,8 +32,22 @@ F_CONTAINER = 0x08        # "Container"
 F_COCKPIT_VHF = 0x10      # cockpit render model, resolved in the car's own folder
 F_DISPLAY = 0x18          # HUD/dashboard display name, e.g. display_camaro_ss (may be null)
 F_EYE_POS = 0x88          # float3 driver eye / cockpit camera position in game space
+F_SEC_CAM = 0x94          # float3 secondary camera / head offset in game space
+F_SEAT_VERT_LIMIT = 0xDC  # float32 vertical seat adjustment limit (+/- m)
+F_SEAT_LONG_MIN = 0xE0    # float32 longitudinal seat min (rearward m)
+F_SEAT_LONG_MAX = 0xE4    # float32 longitudinal seat max (forward m)
+F_SEAT_NEUTRAL = 0xE8     # float32 longitudinal neutral offset
+F_SEAT_MAX_RANGE = 0xEC   # float32 seat adjustment range scalar
+F_SEAT_ADJUST_FLAG = 0x128  # u32 adjustable seat enabled flag (1 = active)
 STRING_FIELDS = {F_GEARSHIFT_NODE: "gearshift_node", F_CONTAINER: "container",
                  F_COCKPIT_VHF: "cockpit_vhf", F_DISPLAY: "display"}
+
+# .cgp camera offsets inside CockpitBin-layout HRDF files (verified on vanilla Formula_Reiza, BMW_M4_GT3, Porsche_992_GT3R)
+CGP_BUMPER_CAM = 0x60        # float3 bumper camera in AMS 2 space
+CGP_BONNET_CAM = 0x6C        # float3 bonnet / hood camera in AMS 2 space
+CGP_ONBOARD_SIDE_CAM = 0x78  # float3 secondary cockpit/mirror-side camera
+CGP_TCAM_ROOF_CAM = 0x84     # float3 roof / airbox T-Cam
+CGP_HIGH_TCAM_CAM = 0x90     # float3 high T-Cam / roll-hoop cam
 
 
 def _a16(x):
@@ -136,10 +151,84 @@ class CockpitBin:
             return None
         return struct.unpack_from("<3f", self.data, F_EYE_POS)
 
-    def set_eye_position(self, xyz):
+    def get_sec_cam(self):
+        if len(self.data) < F_SEC_CAM + 12:
+            return None
+        return struct.unpack_from("<3f", self.data, F_SEC_CAM)
+
+    def set_eye_position(self, xyz, *, sync_sec_cam: bool = True):
         if len(self.data) < F_EYE_POS + 12:
             raise ValueError("cockpit data block too small for eye position")
-        struct.pack_into("<3f", self.data, F_EYE_POS, float(xyz[0]), float(xyz[1]), float(xyz[2]))
+        old_eye = self.get_eye_position()
+        nx, ny, nz = float(xyz[0]), float(xyz[1]), float(xyz[2])
+        struct.pack_into("<3f", self.data, F_EYE_POS, nx, ny, nz)
+        if sync_sec_cam and old_eye is not None and len(self.data) >= F_SEC_CAM + 12:
+            old_sec = self.get_sec_cam()
+            if (old_sec is not None
+                    and all(math.isfinite(v) for v in old_eye + old_sec)
+                    and any(abs(v) > 1e-6 for v in old_sec)
+                    and all(abs(v) < 10.0 for v in old_eye + old_sec)):
+                dx, dy, dz = nx - old_eye[0], ny - old_eye[1], nz - old_eye[2]
+                struct.pack_into("<3f", self.data, F_SEC_CAM,
+                                 old_sec[0] + dx, old_sec[1] + dy, old_sec[2] + dz)
+
+    def get_driver_offset(self):
+        """Return `(eye_pos, sec_cam)` camera coordinates stored in the cockpit properties."""
+        return {"eye_pos": self.get_eye_position(), "sec_cam": self.get_sec_cam()}
+
+    def set_driver_offset(self, delta_xyz):
+        """Shift cockpit eye/secondary camera coordinates by `(dx, dy, dz)` in AMS 2 space."""
+        dx, dy, dz = float(delta_xyz[0]), float(delta_xyz[1]), float(delta_xyz[2])
+        cur_eye = self.get_eye_position()
+        if cur_eye is not None and all(math.isfinite(v) for v in cur_eye):
+            self.set_eye_position((cur_eye[0] + dx, cur_eye[1] + dy, cur_eye[2] + dz), sync_sec_cam=True)
+        elif len(self.data) >= F_SEC_CAM + 12:
+            cur_sec = self.get_sec_cam()
+            if cur_sec is not None and all(math.isfinite(v) for v in cur_sec) and any(abs(v) > 1e-6 for v in cur_sec):
+                struct.pack_into("<3f", self.data, F_SEC_CAM, cur_sec[0] + dx, cur_sec[1] + dy, cur_sec[2] + dz)
+
+    def get_seat_limits(self):
+        if len(self.data) < F_SEAT_MAX_RANGE + 4:
+            return None
+        vert_limit, long_min, long_max, neutral, max_range = struct.unpack_from("<5f", self.data, F_SEAT_VERT_LIMIT)
+        adjustable = None
+        if len(self.data) >= F_SEAT_ADJUST_FLAG + 4:
+            adjustable, = struct.unpack_from("<I", self.data, F_SEAT_ADJUST_FLAG)
+        return {
+            "vert_limit": float(vert_limit),
+            "long_min": float(long_min),
+            "long_max": float(long_max),
+            "neutral": float(neutral),
+            "max_range": float(max_range),
+            "adjustable": int(adjustable) if adjustable is not None else None,
+        }
+
+    def ensure_valid_seat_limits(self, *, min_vert: float = 0.10, min_long: float = 0.15):
+        """Guarantee finite, non-zero seat adjustment bounds (`long_min < long_max`) and active flag."""
+        cur = self.get_seat_limits()
+        if cur is None:
+            return None
+        vert = cur["vert_limit"]
+        if not math.isfinite(vert) or vert < min_vert:
+            vert = max(0.15, float(min_vert))
+        lmin = cur["long_min"]
+        if not math.isfinite(lmin) or lmin > -min_long:
+            lmin = -max(0.15, float(min_long))
+        lmax = cur["long_max"]
+        if not math.isfinite(lmax) or lmax < min_long or lmax <= lmin:
+            lmax = max(0.15, float(min_long))
+        neutral = cur["neutral"]
+        if not math.isfinite(neutral) or abs(neutral) > max(abs(lmin), abs(lmax)):
+            neutral = 0.0
+        mrange = cur["max_range"]
+        if not math.isfinite(mrange) or mrange < min_long:
+            mrange = max(0.25, float(min_long))
+        struct.pack_into("<5f", self.data, F_SEAT_VERT_LIMIT, vert, lmin, lmax, neutral, mrange)
+        if len(self.data) >= F_SEAT_ADJUST_FLAG + 4:
+            adj, = struct.unpack_from("<I", self.data, F_SEAT_ADJUST_FLAG)
+            if adj == 0:
+                struct.pack_into("<I", self.data, F_SEAT_ADJUST_FLAG, 1)
+        return self.get_seat_limits()
 
     # -- write
     def to_bytes(self):
@@ -172,7 +261,7 @@ def _swap_key(s, donor_key, car_name):
 
 def retarget_cockpit_bin(data: bytes, donor_key: str, car_key: str, car_name: str = None,
                          resource_path: str = None, vhf_name: str = None, display_name: str = None,
-                         eye_position=None) -> bytes:
+                         eye_position=None, driver_offset=None, ensure_seat_limits: bool = True) -> bytes:
     """Make a donor's cockpit properties usable by a cloned car.
 
     - cockpit model name (data+0x10): donor key -> car name, e.g. Camaro_SS_Cockpit.vhf ->
@@ -184,6 +273,8 @@ def retarget_cockpit_bin(data: bytes, donor_key: str, car_key: str, car_name: st
     - display name: unchanged by default (the donor's global gui\\display_<donor> exists); pass
       display_name to change it.
     - eye_position: optional (x, y, z) in game space to override the cockpit camera point (+0x88).
+    - driver_offset: optional (dx, dy, dz) shift applied when eye_position is not given.
+    - ensure_seat_limits: when True, repair missing/zero/inverted seat adjustment limits.
     """
     car_name = car_name or car_key
     cb = parse(data)
@@ -194,8 +285,221 @@ def retarget_cockpit_bin(data: bytes, donor_key: str, car_key: str, car_name: st
         cb.set_string(F_DISPLAY, display_name)
     if eye_position is not None and len(cb.data) >= F_EYE_POS + 12:
         cb.set_eye_position(eye_position)
+    elif driver_offset is not None:
+        cb.set_driver_offset(driver_offset)
+    if ensure_seat_limits:
+        cb.ensure_valid_seat_limits()
     cb.set_resource_path(resource_path or f"vehicles\\{car_key.lower()}\\{car_key.lower()}_cockpit.bin")
     return cb.to_bytes()
+
+
+def retarget_cdv_bin(data: bytes, car_key: str, bab_rel_path: str) -> bytes:
+    """Retarget a cloned `<car>.cdv` HRDF binary so AMS 2 loads the repositioned `animation/driver/<car>/<car>.bab`.
+
+    Without retargeting `.cdv`, AMS 2 ignores `Animation/Driver/<new_key>/<new_key>.bab` and keeps loading the
+    donor's `.bab` from `Pakfiles\\Dir\\ANIMATION.bff`, leaving the driver stuck in the donor car's position!
+    """
+    cb = parse(data)
+    bab_norm = bab_rel_path.replace("\\", "/").lstrip("/")
+    patched = False
+    for rel in list(cb.relocs):
+        val = cb.get_string(rel)
+        if val and val.lower().endswith(".bab"):
+            cb.set_string(rel, bab_norm)
+            patched = True
+            break
+    if not patched:
+        raise ValueError("retarget_cdv_bin: no .bab string relocation found in .cdv")
+    cb.set_resource_path(f"vehicles\\{car_key.lower()}\\{car_key.lower()}.cdv")
+    return cb.to_bytes()
+
+
+def retarget_motec_display_bin(data: bytes, car_key: str) -> bytes:
+    """Retarget a `motecdisplay.bin` HRDF header UID to `vehicles\\<car_key>\\motecdisplay.bin`."""
+    cb = parse(data)
+    cb.set_resource_path(f"vehicles\\{(car_key or 'mod').lower()}\\motecdisplay.bin")
+    return cb.to_bytes()
+
+
+def retarget_cdp_bin(data: bytes, car_key: str) -> bytes:
+    """Retarget a `<car>.cdp` HRDF header UID to `vehicles\\<car_key>\\<car_key>.cdp`."""
+    cb = parse(data)
+    cb.set_resource_path(f"vehicles\\{(car_key or 'mod').lower()}\\{(car_key or 'mod').lower()}.cdp")
+    return cb.to_bytes()
+
+
+def retarget_cgp_bin(
+    data: bytes,
+    car_key: str,
+    *,
+    driver_delta: tuple[float, float, float] | None = None,
+    bonnet_pos_ams2: tuple[float, float, float] | None = None,
+    bumper_pos_ams2: tuple[float, float, float] | None = None,
+    body_max_y: float | None = None,
+    ground_y_offset: float = 0.0,
+) -> bytes:
+    """Update `<car>.cgp` onboard / T-Cam / bonnet / bumper cameras and retarget its HRDF UID."""
+    cb = parse(data)
+
+    def _valid_vec3(off: int):
+        if off + 12 > len(cb.data):
+            return None
+        v = struct.unpack_from("<3f", cb.data, off)
+        if all(math.isfinite(x) and abs(x) < 10.0 for x in v) and v[1] > 0.05:
+            return v
+        return None
+
+    def _write_vec3(off: int, xyz: tuple[float, float, float]) -> None:
+        if off + 12 <= len(cb.data):
+            struct.pack_into("<3f", cb.data, off, float(xyz[0]), float(xyz[1]), float(xyz[2]))
+
+    if len(cb.data) >= 0x9C:
+        if driver_delta is not None and all(math.isfinite(float(x)) for x in driver_delta) and sum(abs(float(x)) for x in driver_delta) > 1e-4:
+            dx, dy, dz = float(driver_delta[0]), float(driver_delta[1]), float(driver_delta[2])
+            side = _valid_vec3(CGP_ONBOARD_SIDE_CAM)
+            if side is not None:
+                sx = side[0] if abs(side[0]) < 0.02 else (side[0] + dx)
+                _write_vec3(CGP_ONBOARD_SIDE_CAM, (sx, side[1] + dy, side[2] + dz))
+            tcam = _valid_vec3(CGP_TCAM_ROOF_CAM)
+            if tcam is not None:
+                tx = tcam[0] if abs(tcam[0]) < 0.02 else (tcam[0] + dx)
+                ty = tcam[1] + dy
+                if body_max_y is not None and math.isfinite(body_max_y):
+                    ty = max(ty, float(body_max_y) + 0.05)
+                _write_vec3(CGP_TCAM_ROOF_CAM, (tx, ty, tcam[2] + dz))
+            htcam = _valid_vec3(CGP_HIGH_TCAM_CAM)
+            if htcam is not None:
+                hx = htcam[0] if abs(htcam[0]) < 0.02 else (htcam[0] + dx)
+                hy = htcam[1] + dy
+                tcam_now = _valid_vec3(CGP_TCAM_ROOF_CAM)
+                if tcam_now is not None:
+                    hy = max(hy, tcam_now[1] + 0.08)
+                elif body_max_y is not None and math.isfinite(body_max_y):
+                    hy = max(hy, float(body_max_y) + 0.13)
+                _write_vec3(CGP_HIGH_TCAM_CAM, (hx, hy, htcam[2] + dz))
+
+        if (
+            bonnet_pos_ams2 is not None
+            and all(math.isfinite(float(x)) for x in bonnet_pos_ams2)
+            and 0.2 < float(bonnet_pos_ams2[1]) < 2.2
+            and -3.5 < float(bonnet_pos_ams2[2]) < 1.5
+        ):
+            _write_vec3(CGP_BONNET_CAM, bonnet_pos_ams2)
+        elif abs(float(ground_y_offset)) > 1e-4:
+            bon = _valid_vec3(CGP_BONNET_CAM)
+            if bon is not None:
+                _write_vec3(CGP_BONNET_CAM, (bon[0], bon[1] + float(ground_y_offset), bon[2]))
+
+        if (
+            bumper_pos_ams2 is not None
+            and all(math.isfinite(float(x)) for x in bumper_pos_ams2)
+            and 0.1 < float(bumper_pos_ams2[1]) < 1.8
+            and -4.0 < float(bumper_pos_ams2[2]) < 0.5
+        ):
+            _write_vec3(CGP_BUMPER_CAM, bumper_pos_ams2)
+        elif abs(float(ground_y_offset)) > 1e-4:
+            bmp = _valid_vec3(CGP_BUMPER_CAM)
+            if bmp is not None:
+                _write_vec3(CGP_BUMPER_CAM, (bmp[0], bmp[1] + float(ground_y_offset), bmp[2]))
+
+    cb.set_resource_path(f"vehicles\\{(car_key or 'mod').lower()}\\{(car_key or 'mod').lower()}.cgp")
+    return cb.to_bytes()
+
+
+def configure_digital_cockpit_bin(
+    data: bytes,
+    *,
+    display_name: str = "",
+    rpm_range: tuple[float, float] | None = None,
+    redline: float | None = None,
+    car_key: str = "",
+) -> bytes:
+    """Update a `*_cockpit.bin` with digital `display`, `[ranges] RPMBar`, and `redline` via OMVT.
+
+    Unlike `CockpitBin.set_string`, unpacking/repacking via `ams2kit.omvt.cockpit_bin` can assign
+    `display` even when `F_DISPLAY` was NULL (e.g. analog donors) and write `RPMBar` ranges for
+    shift LEDs. Falls back cleanly for compact synthetic binaries (<304 bytes).
+    """
+    cb = parse(data)
+    is_omvt_full = len(data) >= 0x18 and data[:3] == MAGIC and data[3] in (3, 5) and len(cb.data) >= 304
+    if not is_omvt_full:
+        if display_name and cb.ptr(F_DISPLAY) is not None:
+            cb.set_string(F_DISPLAY, display_name)
+        if car_key:
+            cb.set_resource_path(f"vehicles\\{car_key.lower()}\\{car_key.lower()}_cockpit.bin")
+        return cb.to_bytes()
+
+    from .omvt import cockpit_bin as _omvt_cbin
+
+    text = _omvt_cbin.unpack_bytes(data)
+    blocks: dict[str, list[tuple[str, str]]] = {}
+    meta: list[tuple[str, str]] = []
+    section: str | None = None
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s[0] in ";#":
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            section = s[1:-1]
+            blocks.setdefault(section, [])
+            continue
+        k, _, v = s.partition("=")
+        k, v = k.strip(), v.strip()
+        if section in (None, "cockpit"):
+            meta.append((k, v))
+        else:
+            blocks[section].append((k, v))
+
+    meta_map = dict(meta)
+    meta_order = [k for k, _ in meta]
+
+    def _set_meta(key: str, val: str) -> None:
+        if key not in meta_map:
+            meta_order.append(key)
+        meta_map[key] = val
+
+    if car_key:
+        uid = pak_tool.path_uid(f"vehicles\\{car_key.lower()}\\{car_key.lower()}_cockpit.bin")
+        _set_meta("id", struct.pack("<Q", uid).hex())
+    if display_name:
+        _set_meta("display", display_name)
+    if redline is not None and float(redline) > 0.0:
+        _set_meta("redline", f"{float(redline):.1f}")
+
+    if rpm_range is not None and len(rpm_range) >= 2:
+        lo, hi = float(rpm_range[0]), float(rpm_range[1])
+        if hi > lo > 0.0:
+            motec_rows = list(blocks.get("motec") or [])
+            motec_keys = {k for k, _ in motec_rows}
+            if "SpeedBar" not in motec_keys:
+                motec_rows.insert(0, ("SpeedBar", "-1.0"))
+            if "RPMBar" not in motec_keys:
+                motec_rows.append(("RPMBar", "-1.0"))
+            blocks["motec"] = motec_rows
+
+            range_rows = list(blocks.get("ranges") or [])
+            range_map = {k: v for k, v in range_rows}
+            new_ranges: list[tuple[str, str]] = []
+            # RPMBar must live at index 1 in [ranges] (after SpeedBar) for Madness Engine Motec bars
+            speed_val = range_map.get("SpeedBar", "-1000.0 1.0")
+            new_ranges.append(("SpeedBar", speed_val))
+            new_ranges.append(("RPMBar", f"{lo:.1f} {hi:.1f}"))
+            for k, v in range_rows:
+                if k not in ("SpeedBar", "RPMBar"):
+                    new_ranges.append((k, v))
+            blocks["ranges"] = new_ranges
+
+    out_lines = ["[cockpit]"]
+    for k in meta_order:
+        out_lines.append(f"{k} = {meta_map[k]}")
+    for sec_name, pairs in blocks.items():
+        if not pairs:
+            continue
+        out_lines.append("")
+        out_lines.append(f"[{sec_name}]")
+        for k, v in pairs:
+            out_lines.append(f"{k} = {v}")
+    return _omvt_cbin.pack_bytes("\n".join(out_lines) + "\n")
 
 
 def describe(data: bytes) -> dict:
@@ -206,6 +510,8 @@ def describe(data: bytes) -> dict:
         "strings": cb.strings(), "relocs": [hex(r) for r in cb.relocs],
         "enum_fixups": [(hex(f), n) for f, n in cb.enum_fixups],
         "camera_xyz": struct.unpack_from("<3f", cb.data, 0x88) if len(cb.data) >= 0x94 else None,
+        "sec_cam_xyz": cb.get_sec_cam(),
+        "seat_limits": cb.get_seat_limits(),
         "gauges": {k: {"min": v["min_val"], "points": v["points"]} for k, v in get_gauges(cb).items()},
     }
 

@@ -44,6 +44,16 @@ const kn5Error = ref("");
 const uploading = ref(false);
 const dragging = ref(false);
 const matOverrides = reactive({});
+const hudOverrides = reactive({});
+
+const HUD_ROLES = [
+  { value: "", label: "Auto" },
+  { value: "MOTEC", label: "MOTEC (Primary HUD)" },
+  { value: "MIRROR_L", label: "MIRROR_L (Left Mirror)" },
+  { value: "MIRROR_C", label: "MIRROR_C (Center / Rear Cam)" },
+  { value: "MIRROR_R", label: "MIRROR_R (Right Mirror)" },
+  { value: "STATIC", label: "STATIC (Emissive Only)" },
+];
 
 // Step 3: Target mode & 3D-only options
 const targetMode = ref("replace"); // "replace" | "clone" (for installed mods); external always uses "export"
@@ -51,6 +61,12 @@ const cloneName = ref("");
 const cloneDisplay = ref("");
 const cloneClass = ref("");
 const outDir = ref("");
+
+// Pure vanilla clone (without replacing 3D or physics)
+const vanillaCloneName = ref("");
+const vanillaCloneDisplay = ref("");
+const vanillaCloneClass = ref("");
+const vanillaCloneResult = ref(null);
 
 const alignWheels = ref(true);
 const alignCockpitCam = ref(true);
@@ -68,9 +84,30 @@ const zipResult = ref(null);
 
 const SHADERS = [
   "bodywork2",
+  "bodywork_chrome",
   "bodywork_carbon",
   "bodywork_plastic",
   "bodywork_carbon_cpit",
+  "wheels_rim",
+  "tyres",
+  "wheels",
+  "wheels_disc",
+  "wheels_translucent",
+  "grille_radiator",
+  "grille_mesh_translucent",
+  "dash_plastic",
+  "dash_carbon",
+  "gauges_backlit",
+  "gauges_glass",
+  "dashboard_glass",
+  "display_lcd",
+  "leds_emissive",
+  "leds_steeringwheel",
+  "openwheel_cockpit",
+  "openwheel_cockpit_metal",
+  "mechanical_metal",
+  "mechanical_exhaust",
+  "leather_interior",
   "vehicles_basic",
   "vehicles_basic_alcantara",
   "vehicles_basic_plastic",
@@ -78,13 +115,10 @@ const SHADERS = [
   "vehicles_basic_lights",
   "vehicles_basic_alphatest",
   "vehicles_basic_translucent",
+  "light_lens_glassy",
   "glass",
   "glass_windscreen",
-  "dashboard_glass",
   "mirror",
-  "wheels",
-  "wheels_disc",
-  "wheels_translucent",
   "hud_solid",
 ];
 
@@ -163,6 +197,21 @@ watch(selectedCar, (car) => {
     if (!cloneClass.value && car.cls) cloneClass.value = car.cls;
   }
 });
+
+watch(selectedVanillaName, (name) => {
+  vanillaCloneResult.value = null;
+  if (!name) {
+    vanillaCloneName.value = "";
+    vanillaCloneDisplay.value = "";
+    vanillaCloneClass.value = "";
+    return;
+  }
+  const c = (vanillaData.value.cars || []).find(x => x.name === name);
+  const clean = name.toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 28);
+  vanillaCloneName.value = `${clean || "vanilla"}_mod`;
+  vanillaCloneDisplay.value = `${(c?.display || name).trim()} (Mod)`;
+  vanillaCloneClass.value = c?.cls || "";
+}, { immediate: true });
 
 watch([selectedCar, kn5Report], () => {
   emit("summary", {
@@ -396,6 +445,12 @@ async function inspectKn5() {
         matOverrides[m.name] = m.ams2_shader;
       }
     }
+    Object.keys(hudOverrides).forEach(k => delete hudOverrides[k]);
+    if (res.classification?.hud_candidates) {
+      for (const c of res.classification.hud_candidates) {
+        hudOverrides[c.node_name] = c.override || "";
+      }
+    }
     const bestSkin = (res.skins || []).find(s => s.overrides?.length);
     skinChoice.value = bestSkin ? bestSkin.path : "";
   } catch (e) {
@@ -440,6 +495,43 @@ function collectOverrides() {
   return Object.keys(mats).length ? { materials: mats } : {};
 }
 
+function collectHudOverrides() {
+  const out = {};
+  for (const [k, v] of Object.entries(hudOverrides)) {
+    if (v) out[k] = v;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
+function runVanillaClone() {
+  if (!isVanillaSource.value || !selectedVanillaName.value || !vanillaCloneName.value.trim() || !vanillaCloneDisplay.value.trim() || job.running) return;
+  vanillaCloneResult.value = null;
+  modActionMsg.value = "";
+  modError.value = "";
+  runJob(
+    "clone_vanilla",
+    {
+      mod_dir: selectedCar.value?.root_dir || installedData.value.game_dir || null,
+      vanilla_car: selectedVanillaName.value,
+      clone_name: vanillaCloneName.value.trim(),
+      clone_display: vanillaCloneDisplay.value.trim(),
+      clone_class: vanillaCloneClass.value.trim(),
+    },
+    async (doneJob) => {
+      if (!doneJob.error && doneJob.result) {
+        vanillaCloneResult.value = doneJob.result;
+        await loadInstalledMods(true);
+      }
+    }
+  );
+}
+
+function selectClonedVanillaMod() {
+  const crd = vanillaCloneResult.value?.target_crd;
+  sourceTab.value = "installed";
+  if (crd) selectedInstalledCrd.value = crd;
+}
+
 function runSwap() {
   if (!canRun.value) return;
   swapResult.value = null;
@@ -459,6 +551,7 @@ function runSwap() {
       import_all_skins: importAllSkins.value,
       out_dir: effectiveMode.value === "export" ? (effectiveOutDir.value || null) : null,
       overrides: collectOverrides(),
+      hud_overrides: collectHudOverrides(),
       compressed_dds: compressedDds.value,
       max_tex_dim: Number(maxTexDim.value) || 0,
       bake_detail: bakeDetail.value,
@@ -677,8 +770,8 @@ async function saveShaderEdits() {
           </div>
           <div class="row" style="gap:6px" @click.stop>
             <span v-if="c.has_backup" class="badge warn">3D reemplazado</span>
-            <span v-if="c.is_kn5_clone" class="badge ok">Clon KN5</span>
-            <button v-if="c.car_dir_rel" class="ghost small" @click="openShaderEditor(c)" :disabled="job.running">
+            <span v-if="c.is_kn5_clone" class="badge ok">{{ c.clone_kind === 'vanilla' ? 'Clon Vanilla' : 'Clon KN5' }}</span>
+            <button v-if="c.car_dir_rel && c.mtx_count > 0" class="ghost small" @click="openShaderEditor(c)" :disabled="job.running">
               Editar Shaders
             </button>
             <button v-if="c.has_backup" class="ghost small" @click="restoreInstalledCar(c)" :disabled="job.running">
@@ -708,7 +801,7 @@ async function saveShaderEdits() {
         </button>
       </div>
       <div class="help" style="margin-bottom:8px">
-        Los vehículos vanilla se usan solo como base de físicas/sonidos/cockpit en modo <b>Clonar como vehículo nuevo</b> — nunca se modifican los archivos originales del juego.
+        Podés clonar cualquier auto vanilla <b>tal cual está</b> (sin cambiar 3D ni físicas) para editarlo libremente como mod independiente, o usarlo como base para importar un <code>.kn5</code> en el Paso 2. Nunca se modifican los archivos originales del juego.
       </div>
       <div class="mod-list">
         <div
@@ -722,7 +815,62 @@ async function saveShaderEdits() {
             <b>{{ c.display || c.name }}</b>
             <span style="opacity:0.65; margin-left:8px; font-size:0.86em"><code>{{ c.name }}</code> · {{ c.cls || "Sin clase" }}</span>
           </div>
-          <span class="badge">Vanilla (solo clonar)</span>
+          <span class="badge">Vanilla</span>
+        </div>
+      </div>
+
+      <!-- Direct standalone vanilla clone (zero model/physics replacement) -->
+      <div v-if="selectedCar && isVanillaSource" style="margin-top:12px; padding:12px; background:rgba(255,255,255,0.03); border-radius:6px; border:1px solid var(--line)">
+        <div style="margin-bottom:8px">
+          <b>Clonar "{{ selectedCar.display }}" directamente como Mod independiente (sin reemplazar 3D ni físicas)</b>
+          <div class="help" style="margin:2px 0 0">
+            Extrae su 3D (<code>.vhf</code>/<code>.meb</code>), materiales, texturas, físicas (<code>.vdfm</code>/<code>.cdfbin</code>/<code>.sdfbin</code>/<code>.edfbin</code>/<code>.gdfbin</code>), cockpit, cámaras, sonido y miniaturas a <code>UserData\Mods\</code> y <code>Vehicles\</code>, listo para editar libremente.
+          </div>
+        </div>
+        <div class="grid">
+          <label class="f">
+            Nombre visible en el menú de AMS 2
+            <input v-model="vanillaCloneDisplay" placeholder="Ej: ARC Camaro (Mod)" :disabled="job.running" />
+          </label>
+          <label class="f">
+            Nombre interno (carpeta / ID, sin espacios)
+            <input v-model="vanillaCloneName" placeholder="Ej: arc_camaro_mod" :disabled="job.running" />
+          </label>
+          <label class="f">
+            Clase en el menú (opcional)
+            <input v-model="vanillaCloneClass" :placeholder="selectedCar.cls || 'Misma clase vanilla'" :disabled="job.running" />
+          </label>
+        </div>
+        <div class="row" style="gap:10px; margin-top:10px">
+          <button @click="runVanillaClone" :disabled="job.running || !vanillaCloneName.trim() || !vanillaCloneDisplay.trim()">
+            {{ job.running ? "Clonando vehículo vanilla..." : "Clonar vehículo Vanilla como Mod independiente" }}
+          </button>
+          <button v-if="vanillaCloneResult?.out_dir" class="ghost" @click="api('/api/open', { path: vanillaCloneResult.out_dir })">
+            Abrir carpeta generada
+          </button>
+        </div>
+
+        <div v-if="vanillaCloneResult" class="alert-ok" style="margin-top:10px">
+          <b>¡Vehículo vanilla clonado como "{{ vanillaCloneResult.target_car }}"!</b>
+          <br />
+          <span style="font-size:0.9em; opacity:0.92">
+            Extraídos: <b>{{ vanillaCloneResult.meb_count }}</b> <code>.meb</code> ·
+            <b>{{ vanillaCloneResult.bmt_count }}</b> <code>.bmt</code> ·
+            <b>{{ vanillaCloneResult.dds_count }}</b> <code>.dds</code> ·
+            <b>{{ vanillaCloneResult.physics_files }}</b> físicas ·
+            <b>{{ vanillaCloneResult.preview_count }}</b> miniaturas
+          </span>
+          <div style="margin-top:6px; font-size:0.86em">
+            Registrado en <code>{{ vanillaCloneResult.user_mod_dir }}</code> (y archivos sueltos en <code>{{ vanillaCloneResult.out_dir }}</code>). Ya podés editarlo o elegirlo en AMS 2 sin tocar el auto vanilla.
+          </div>
+          <div class="row" style="gap:8px; margin-top:8px">
+            <button class="ghost small" @click="selectClonedVanillaMod">
+              Ver en "Mods instalados"
+            </button>
+            <button v-if="vanillaCloneResult.clone_name" @click="exportCloneZip(vanillaCloneResult.clone_name)" :disabled="picking || zipExporting">
+              {{ zipExporting ? "Exportando .zip..." : "Exportar .zip para Content Manager (AMS2CM)" }}
+            </button>
+          </div>
         </div>
       </div>
     </template>
@@ -930,6 +1078,34 @@ async function saveShaderEdits() {
                   <td>
                     <select v-model="matOverrides[m.name]" style="padding:4px 8px">
                       <option v-for="s in SHADERS" :key="s" :value="s">{{ s }}</option>
+                    </select>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </details>
+
+          <details v-if="kn5Report.classification.hud_candidates?.length" style="margin-top:10px">
+            <summary style="cursor:pointer"><b>Pantallas y espejos de cabina ({{ kn5Report.classification.hud_candidates.length }} detectados — clic para reasignar)</b></summary>
+            <table class="cmp-table" style="margin-top:8px">
+              <thead>
+                <tr>
+                  <th>Nodo</th>
+                  <th>Material</th>
+                  <th>Detectado</th>
+                  <th>Tris</th>
+                  <th>Asignación</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="c in kn5Report.classification.hud_candidates" :key="c.node_idx">
+                  <td><code>{{ c.node_name }}</code></td>
+                  <td style="opacity:0.8">{{ c.mat_name }}</td>
+                  <td><span class="badge">{{ c.detected }}</span></td>
+                  <td>{{ c.tris }}</td>
+                  <td>
+                    <select v-model="hudOverrides[c.node_name]" style="padding:4px 8px">
+                      <option v-for="r in HUD_ROLES" :key="r.value" :value="r.value">{{ r.label }}</option>
                     </select>
                   </td>
                 </tr>

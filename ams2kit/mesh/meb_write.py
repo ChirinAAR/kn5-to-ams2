@@ -102,20 +102,61 @@ def recompute(m):
     return res
 
 
+def fix_winding_for_transform(positions, normals, indices, det_m: float = 1.0):
+    """Flip triangle winding `(i0, i1, i2) -> (i0, i2, i1)` when `det_m < 0` and verify normals."""
+    pos = [tuple(float(c) for c in p) for p in positions]
+    nrm = [_norm(tuple(float(c) for c in n)) for n in normals]
+    idx = list(indices)
+    if det_m < 0.0:
+        for t in range(0, len(idx) - 2, 3):
+            idx[t + 1], idx[t + 2] = idx[t + 2], idx[t + 1]
+    # Verify face winding agrees with vertex normals; flip if inverted
+    agree = 0.0
+    valid = 0
+    for t in range(0, len(idx) - 2, 3):
+        i0, i1, i2 = idx[t], idx[t + 1], idx[t + 2]
+        p0, p1, p2 = pos[i0], pos[i1], pos[i2]
+        e1 = (p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2])
+        e2 = (p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2])
+        fn = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
+        fl = math.sqrt(fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2])
+        if fl > 1e-10:
+            vn = (
+                (nrm[i0][0] + nrm[i1][0] + nrm[i2][0]) / 3.0,
+                (nrm[i0][1] + nrm[i1][1] + nrm[i2][1]) / 3.0,
+                (nrm[i0][2] + nrm[i1][2] + nrm[i2][2]) / 3.0,
+            )
+            agree += (fn[0] * vn[0] + fn[1] * vn[1] + fn[2] * vn[2]) / fl
+            valid += 1
+    if valid and (agree / valid) < -0.05:
+        for t in range(0, len(idx) - 2, 3):
+            idx[t + 1], idx[t + 2] = idx[t + 2], idx[t + 1]
+    return pos, nrm, idx
+
+
 # ---------------------------------------------------------------- building new meshes
 def build_static_mesh(file_name, name, positions, normals, tangents, binormals, uvs, submeshes,
-                      colors=None, dyn_env=1):
+                      colors=None, dyn_env=1, uv1s=None, transform_det: float = 1.0):
     """Build a non-skinned Meb.
 
     positions/normals/tangents/binormals: lists of 3-tuples in GAME space
         (X = car left, Y = up, Z = rear; front of car is -Z) -- see FINDINGS.md.
-    uvs: list of 2-tuples, D3D convention (v = 0 at top of texture).
+    uvs: list of 2-tuples, D3D convention (v = 0 at top of texture), preserved unwrapped (>1.0 allowed).
+    uv1s: optional secondary UV channel (TEXCOORD1) for composite detail shaders.
     submeshes: list of (material_path, [i0, i1, i2, ...]) e.g. 'vehicles\\BYD_Seal\\BYD_SEAL_PAINT.mtx'.
         Triangle order must satisfy (b-a)x(c-a) . normal > 0.
     colors: list of (r, g, b, a) bytes; default white (used as baked AO in donors).
     Stream set mirrors the simplest donor layout (wheel): POSITION(enc) COLOR NORMAL TANGENT
-    BINORMAL TEXCOORD0(float2).
+    BINORMAL TEXCOORD0(float2) [plus optional TEXCOORD1(float2)].
     """
+    if transform_det < 0.0:
+        all_idx = [i for _, idx in submeshes for i in idx]
+        positions, normals, _ = fix_winding_for_transform(positions, normals, all_idx, det_m=transform_det)
+        submeshes = [
+            (mat, [idx[k] if k % 3 == 0 else (idx[k + 1] if k % 3 == 1 else idx[k - 1]) for k in range(len(idx))])
+            for mat, idx in submeshes
+        ]
+
     # Donor meshes store each submesh's vertices as one contiguous, disjoint range
     # (min_index..max_index). Reorder (and duplicate shared vertices) to match.
     order, new_subs = [], []
@@ -130,7 +171,9 @@ def build_static_mesh(file_name, name, positions, normals, tangents, binormals, 
         new_subs.append((mat, out_idx))
     submeshes = new_subs
     pick = lambda arr: [arr[i] for i in order] if arr is not None else None
-    positions, normals, tangents, binormals, uvs, colors = map(pick, (positions, normals, tangents, binormals, uvs, colors))
+    positions, normals, tangents, binormals, uvs, uv1s, colors = map(
+        pick, (positions, normals, tangents, binormals, uvs, uv1s, colors)
+    )
     nv = len(positions)
     if nv > 65535:
         raise ValueError('u16 indices: split meshes above 65535 vertices')
@@ -158,6 +201,8 @@ def build_static_mesh(file_name, name, positions, normals, tangents, binormals, 
                  R.Stream(2, 4, 0, pack(2, tangents)),
                  R.Stream(2, 5, 0, pack(2, binormals)),
                  R.Stream(1, 3, 0, pack(1, uvs))]
+    if uv1s is not None:
+        m.streams.append(R.Stream(1, 3, 1, pack(1, uv1s)))
     for mat, idx in submeshes:
         sub = [pos[i] for i in set(idx)]
         b2 = aabb_of(sub)

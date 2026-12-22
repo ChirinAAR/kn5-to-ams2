@@ -266,9 +266,52 @@ def _mesh_files(pr):
     return out
 
 
+def unpack_vehicle_files(target_path, out_dir=None):
+    """Unpack one binary file or all supported OMVT binaries in a vehicle folder to readable text."""
+    from . import omvt
+
+    p = Path(target_path)
+    if p.is_dir():
+        return {"files": omvt.unpack_vehicle_dir(p, out_dir=out_dir)}
+    out_p = omvt.unpack_file(p, dst=out_dir)
+    return {"file": str(out_p)}
+
+
+def pack_vehicle_files(target_path, out_dir=None, kind=None):
+    """Pack one readable OMVT text file or all OMVT texts in a folder back into Madness binaries."""
+    from . import omvt
+
+    p = Path(target_path)
+    if p.is_dir():
+        return {"files": omvt.pack_vehicle_dir(p, out_dir=out_dir)}
+    out_p = omvt.pack_file(p, dst=out_dir, kind=kind)
+    return {"file": str(out_p)}
+
+
 def job(action, body):
     """Return fn(log) for a background job."""
     path = body.get("path")
+
+    if action == "omvt_unpack":
+        return lambda log: unpack_vehicle_files(body["target_path"], out_dir=body.get("out_dir") or None)
+
+    if action == "omvt_pack":
+        return lambda log: pack_vehicle_files(
+            body["target_path"], out_dir=body.get("out_dir") or None, kind=body.get("kind") or None,
+        )
+
+    if action == "clone_vanilla":
+        def fn(log):
+            from .kn5 import vanilla_clone
+            return vanilla_clone.clone_vanilla_car(
+                body.get("mod_dir") or _game(),
+                body["vanilla_car"],
+                clone_name=body.get("clone_name") or "",
+                clone_display=body.get("clone_display") or "",
+                clone_class=body.get("clone_class") or "",
+                log=log,
+            )
+        return fn
 
     if action == "swap_mod_3d":
         def fn(log):
@@ -286,6 +329,7 @@ def job(action, body):
                 skin_dir=body.get("skin_dir") if "skin_dir" in body else "auto",
                 import_all_skins=bool(body.get("import_all_skins", True)),
                 overrides=body.get("overrides") or None,
+                hud_overrides=body.get("hud_overrides") or None,
                 compressed_dds=bool(body.get("compressed_dds", True)),
                 max_tex_dim=int(body.get("max_tex_dim", 2048)),
                 bake_detail=bool(body.get("bake_detail", True)),

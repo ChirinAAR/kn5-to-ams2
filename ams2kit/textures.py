@@ -434,7 +434,8 @@ def _resize_rgba(arr: np.ndarray, w: int, h: int) -> np.ndarray:
 
 def _tile_detail(detail_rgba: np.ndarray, target_h: int, target_w: int, mult: float) -> np.ndarray:
     """Tile an AC txDetail texture across (target_h, target_w) with UV multiplier `mult` (no alpha premul)."""
-    m = max(1.0, min(float(mult), 32.0))
+    max_mult = max(1.0, float(min(target_h, target_w)) / 4.0)
+    m = max(1.0, min(float(mult), max_mult))
     tile_w = max(4, int(round(target_w / m)))
     tile_h = max(4, int(round(target_h / m)))
     small = _resize_rgba(detail_rgba, tile_w, tile_h)
@@ -442,6 +443,86 @@ def _tile_detail(detail_rgba: np.ndarray, target_h: int, target_w: int, mult: fl
     rx = (target_w + tile_w - 1) // tile_w
     tiled = np.tile(small, (ry, rx, 1))
     return tiled[:target_h, :target_w]
+
+
+def convert_txmaps_to_ams2(
+    maps_rgba: np.ndarray | None,
+    *,
+    props: dict | None = None,
+    ams_shader: str = "vehicles_basic",
+    diff_rgba: np.ndarray | None = None,
+    compressed: bool = True,
+    max_dim: int = 1024,
+) -> tuple[bytes | None, bytes | None, float]:
+    """Pixel-by-pixel conversion of AC `txMaps` (`R`=specular, `G`=gloss, `B`=fresnel) -> `(spec_dds, fresnel_dds, refl_mean)`.
+
+    Returns `(spec_dds, fresnel_dds, refl_mean)` where `fresnel_dds` is generated for non-dummy
+    maps carrying spatial Fresnel variation (or `None` for 16x16 dummy constants).
+    """
+    if maps_rgba is None:
+        return None, None, 1.0
+    props = props or {}
+
+    def _p1(name, default):
+        v = props.get(name)
+        if v is None:
+            return default
+        return float(v[0]) if isinstance(v, (list, tuple)) else float(v)
+
+    ks_spec = max(0.0, min(_p1("ksSpecular", 0.3), 5.0))
+    ks_exp = max(1.0, min(_p1("ksSpecularEXP", 40.0), 1024.0))
+    maps_is_dummy = max(maps_rgba.shape[:2]) <= 32
+    mf = maps_rgba.astype(np.float32) / 255.0
+    refl_mean = float(np.mean(mf[..., 2]))
+
+    if ams_shader == "wheels_disc":
+        if maps_is_dummy:
+            spec_u8 = np.full((16, 16, 4), [104, 104, 104, 56], dtype=np.uint8)
+            return dds_encode(spec_u8, has_alpha=True, compressed=compressed), None, refl_mean
+        si = np.clip(0.30 + mf[..., 0] * 0.40, 0.20, 0.72)
+        gl = np.clip(0.18 + mf[..., 1] * 0.25, 0.15, 0.45)
+        spec_arr = np.stack([si, si, si, gl], axis=-1)
+        out_spec = dds_encode(
+            np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8),
+            has_alpha=True, compressed=compressed, max_dim=min(max_dim, 512) if max_dim else 512,
+        )
+        return out_spec, None, refl_mean
+
+    if ams_shader == "bodywork2":
+        if maps_is_dummy:
+            spec_u8 = np.full((16, 16, 4), [82, 82, 82, 84], dtype=np.uint8)
+            return dds_encode(spec_u8, has_alpha=True, compressed=compressed), None, refl_mean
+        spec_int = np.clip(0.22 + mf[..., 0] * 0.24, 0.16, 0.48)
+        gloss = np.clip(0.24 + mf[..., 1] * 0.22, 0.20, 0.48)
+        spec_arr = np.stack([spec_int, spec_int, spec_int, gloss], axis=-1)
+        out_spec = dds_encode(
+            np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8),
+            has_alpha=True, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024,
+        )
+    else:
+        spec_int = np.clip(mf[..., 0] * min(ks_spec, 1.2) * 0.75, 0.0, 0.85)
+        gloss_cap = 0.48 if ks_exp < 50.0 else (0.72 if ks_exp < 160.0 else 0.88)
+        gloss = np.clip(mf[..., 1] * gloss_cap, 0.04, gloss_cap)
+        if diff_rgba is not None:
+            d_rs = _resize_rgba(diff_rgba, maps_rgba.shape[1], maps_rgba.shape[0]).astype(np.float32)[..., :3] / 255.0
+            tint = 0.75 + 0.25 * d_rs
+        else:
+            tint = 1.0
+        spec_rgb = np.clip(spec_int[..., None] * tint, 0.0, 0.85)
+        spec_arr = np.concatenate([spec_rgb, gloss[..., None]], axis=-1)
+        out_spec = dds_encode(
+            np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8),
+            has_alpha=True, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024,
+        )
+
+    out_fresnel = None
+    if not maps_is_dummy and float(np.std(mf[..., 2])) > 0.01:
+        fb = np.clip(mf[..., 2] * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        fres_rgba = np.stack([fb, fb, fb, np.full_like(fb, 255)], axis=-1)
+        out_fresnel = dds_encode(
+            fres_rgba, has_alpha=False, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024,
+        )
+    return out_spec, out_fresnel, refl_mean
 
 
 def flat_normal_dds(size: int = 16, compressed: bool = True) -> bytes:
@@ -575,19 +656,24 @@ def ac_maps_to_ams2(
         "carbon", "alcnt", "alcantara", "leather", "pleather", "suede", "plastic",
         "fabric", "cloth", "carpet", "metal", "scratch", "noise", "grain", "woven",
         "mesh", "stitch", "foam", "rubber", "grip", "dash", "seat", "sw_",
+        "grille", "grill", "perforat", "weave", "hex", "honeycomb",
     )
     is_repeating_pattern = (
         detail_mult >= 2.0
         or detail_norm_bytes is not None
         or any(k in det_name_l for k in _pattern_tokens)
-        or any(k in mat_name_l for k in ("int_dash", "int_seat", "int_sw_", "alcantara", "leather", "suede", "carbon"))
+        or any(k in mat_name_l for k in ("int_dash", "int_seat", "int_sw_", "alcantara", "leather", "suede", "carbon", "grille", "grill"))
     )
 
+    # Bodywork2 must NEVER punch Alpha=0 carbon holes on BODY meshes (AC ports have no carbon sub-mesh underneath).
+    # Carbon/matte/metallic finishes are handled via _spec + scalar fresnelFactor or dedicated pure-carbon meshes.
+    is_mixed_paint_carbon = False
+
     # Activate D3D hardware WRAP tiling for ALL repeating micro-patterns (carbon, alcantara, leather,
-    # interior plastic grain, scratches, brushed metal) — even when AC left detailUVMultiplier at 0 or 1!
+    # interior plastic grain, grilles, scratches, brushed metal) — even when AC left detailUVMultiplier at 0 or 1!
     use_hw_detail = (
         bake_detail
-        and use_detail
+        and (use_detail or (detail_mult >= 2.0 and is_repeating_pattern))
         and det_rgba is not None
         and not det_is_white
         and not det_is_colour_atlas
@@ -596,6 +682,17 @@ def ac_maps_to_ams2(
         and ams_shader not in ("bodywork2", "bodywork_plastic", "glass", "glass_windscreen", "dashboard_glass", "mirror", "hud_solid", "lightglow_billboard")
         and not keep_alpha
     )
+
+    uv1_scale = 1.0
+    if (
+        not use_hw_detail
+        and det_rgba is not None
+        and not det_is_white
+        and (use_detail or detail_mult >= 2.0)
+        and detail_mult > 1.01
+        and is_repeating_pattern
+    ):
+        uv1_scale = float(detail_mult)
 
     is_interior_fabric = is_alcantara or is_int_plastic or (
         use_hw_detail
@@ -607,7 +704,9 @@ def ac_maps_to_ams2(
     )
 
     uv_scale = 1.0
+    raw_diff_rgba = diff_rgba
     ao_rgb = None
+    out_mixed_vinyls = None
     will_bake_detail = (not use_hw_detail) and (det_rgba is not None) and (not det_is_white) and has_detail_mask
 
     # Compute AC ksDiffuse/ksAmbient albedo gain for non-paint, non-plastic, non-glass, non-light opaque materials
@@ -673,21 +772,28 @@ def ac_maps_to_ams2(
         need_albedo_scale = (albedo_gain < 0.96)
         need_black_lift = (
             not is_light
-            and ams_shader in ("vehicles_basic", "vehicles_basic_alphatest", "vehicles_basic_alcantara", "vehicles_basic_plastic")
+            and ams_shader in (
+                "vehicles_basic", "vehicles_basic_alphatest", "vehicles_basic_alcantara",
+                "vehicles_basic_plastic", "bodywork_plastic", "bodywork_carbon", "bodywork_carbon_cpit",
+                "dash_plastic", "dash_carbon", "mechanical_metal", "openwheel_cockpit", "openwheel_cockpit_metal",
+            )
             and diff_rgba is not None
-            and max(diff_rgba.shape[:2]) <= 32
-            and float(diff_rgba[..., :3].mean()) < 5.0
-            and float(diff_rgba[..., :3].std()) < 1.0
+            and float(diff_rgba[..., :3].mean()) < 8.0
+            and float(diff_rgba[..., :3].std()) < 3.0
         )
         need_redlight_tint = bool(is_light and force_glow_rgb is not None)
-        need_shader_diff_fix = is_glass or is_plastic or need_black_lift or need_redlight_tint
+        need_opaque_alpha_fix = (not keep_alpha) and (
+            is_paint or (diff_rgba is not None and int(diff_rgba[..., 3].min()) < 255)
+        )
+        need_shader_diff_fix = is_glass or is_plastic or need_black_lift or need_redlight_tint or need_opaque_alpha_fix
+
         diff_passthrough = (
             diff_bytes is not None
             and is_ams2_dds(diff_bytes, require_mips=True)
             and not will_bake_detail
             and not need_albedo_scale
             and not need_shader_diff_fix
-            and (keep_alpha or (dds_info(diff_bytes)["fourcc"] in ("DXT1", "DXT3", "DXT5")))
+            and (keep_alpha or (dds_info(diff_bytes)["fourcc"] == "DXT1"))
             and (not max_dim or max(dds_info(diff_bytes)["width"], dds_info(diff_bytes)["height"]) <= max_dim)
         )
         if diff_passthrough:
@@ -761,10 +867,10 @@ def ac_maps_to_ams2(
             out_diff = dds_encode(work, has_alpha=keep_alpha, compressed=compressed, max_dim=max_dim)
             diff_rgba = work
 
-    # --- 2. Specular (calibrated to AMS 2 Madness Engine shaders) ---
+    # --- 2. Specular & Fresnel (calibrated to AMS 2 Madness Engine shaders) ---
     maps_rgba = decode_image_bytes(maps_bytes) if maps_bytes else None
     refl_mean = 1.0
-    maps_is_dummy = (maps_rgba is not None and max(maps_rgba.shape[:2]) <= 32)
+    out_fresnel = None
 
     if is_glass:
         # Crystal-clear automotive glass specular (matches generic_windows.mtx / generic_lightglass.mtx)
@@ -776,13 +882,9 @@ def ac_maps_to_ams2(
         spec_u8 = np.full((16, 16, 4), [sv, sv, sv + 3 if is_chrome else 168, gv], dtype=np.uint8)
         out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
     elif is_disc:
-        # Calibrated to ELMS 2025 por_992_gt3r_disc_spec.dds (~103 RGB, ~55 A)
-        if maps_rgba is not None and not maps_is_dummy:
-            mf = maps_rgba.astype(np.float32) / 255.0
-            si = np.clip(0.30 + mf[..., 0] * 0.40, 0.20, 0.72)
-            gl = np.clip(0.18 + mf[..., 1] * 0.25, 0.15, 0.45)
-            spec_arr = np.stack([si, si, si, gl], axis=-1)
-            out_spec = dds_encode(np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8), has_alpha=True, compressed=compressed, max_dim=min(max_dim, 512) if max_dim else 512)
+        conv_m = convert_txmaps_to_ams2(maps_rgba, props=props, ams_shader="wheels_disc", compressed=compressed, max_dim=max_dim)
+        if conv_m[0] is not None:
+            out_spec, _, refl_mean = conv_m
         else:
             spec_u8 = np.full((16, 16, 4), [104, 104, 104, 56], dtype=np.uint8)
             out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
@@ -800,15 +902,9 @@ def ac_maps_to_ams2(
         out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
     elif is_paint:
         # Real AMS 2 bodywork2.fx paint uses controlled spec (~82 RGB, ~84 A) + raceCarPaint=true + fresnelFactor=0.67
-        if maps_rgba is not None and not maps_is_dummy:
-            mf = maps_rgba.astype(np.float32) / 255.0
-            spec_int = np.clip(0.22 + mf[..., 0] * 0.24, 0.16, 0.48)
-            gloss = np.clip(0.24 + mf[..., 1] * 0.22, 0.20, 0.48)
-            spec_arr = np.stack([spec_int, spec_int, spec_int, gloss], axis=-1)
-            out_spec = dds_encode(
-                np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8),
-                has_alpha=True, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024,
-            )
+        conv_m = convert_txmaps_to_ams2(maps_rgba, props=props, ams_shader="bodywork2", compressed=compressed, max_dim=max_dim)
+        if conv_m[0] is not None:
+            out_spec, out_fresnel, refl_mean = conv_m
         else:
             spec_u8 = np.full((16, 16, 4), [82, 82, 82, 84], dtype=np.uint8)
             out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
@@ -817,21 +913,8 @@ def ac_maps_to_ams2(
         spec_u8 = np.full((16, 16, 4), [62, 62, 62, 72], dtype=np.uint8)
         out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
     elif maps_rgba is not None and not use_hw_detail:
-        mf = maps_rgba.astype(np.float32) / 255.0
-        spec_int = np.clip(mf[..., 0] * min(ks_spec, 1.2) * 0.75, 0.0, 0.85)
-        gloss_cap = 0.48 if ks_exp < 50.0 else (0.72 if ks_exp < 160.0 else 0.88)
-        gloss = np.clip(mf[..., 1] * gloss_cap, 0.04, gloss_cap)
-        refl_mean = float(np.mean(mf[..., 2]))
-        if diff_rgba is not None:
-            d_rs = _resize_rgba(diff_rgba, maps_rgba.shape[1], maps_rgba.shape[0]).astype(np.float32)[..., :3] / 255.0
-            tint = 0.75 + 0.25 * d_rs
-        else:
-            tint = 1.0
-        spec_rgb = np.clip(spec_int[..., None] * tint, 0.0, 0.85)
-        spec_arr = np.concatenate([spec_rgb, gloss[..., None]], axis=-1)
-        out_spec = dds_encode(
-            np.clip(spec_arr * 255.0 + 0.5, 0, 255).astype(np.uint8),
-            has_alpha=True, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024,
+        out_spec, out_fresnel, refl_mean = convert_txmaps_to_ams2(
+            maps_rgba, props=props, ams_shader=ams_shader, diff_rgba=diff_rgba, compressed=compressed, max_dim=max_dim,
         )
     else:
         # Compact 16x16 spec/gloss map from scalar ksSpecular & ksSpecularEXP (also used for tiled detail mats)
@@ -874,8 +957,24 @@ def ac_maps_to_ams2(
     out_glow = None
     if is_light and force_glow_rgb is not None:
         r_g, g_g, b_g = (int(np.clip(c, 0, 255)) for c in force_glow_rgb[:3])
-        g_arr = np.full((16, 16, 4), [r_g, g_g, b_g, 255], dtype=np.uint8)
-        out_glow = dds_encode(g_arr, has_alpha=False, compressed=compressed)
+        em_rgba = decode_image_bytes(emissive_bytes) if emissive_bytes else None
+        has_em_detail = em_rgba is not None and (float(em_rgba[..., :3].std()) > 4.0 or int(em_rgba[..., 3].min()) < 245)
+        src_diff = raw_diff_rgba if raw_diff_rgba is not None else diff_rgba
+        has_diff_detail = src_diff is not None and (float(src_diff[..., :3].std()) > 4.0 or int(src_diff[..., 3].min()) < 245)
+        mask_src = em_rgba if has_em_detail else (src_diff if has_diff_detail else None)
+        if mask_src is not None:
+            lum = mask_src[..., :3].max(axis=-1).astype(np.float32) / 255.0
+            if int(mask_src[..., 3].min()) < 245:
+                lum *= (mask_src[..., 3].astype(np.float32) / 255.0)
+            mask = np.clip((lum - 0.12) / 0.78, 0.0, 1.0)
+            glow_rgb = np.array([r_g, g_g, b_g], dtype=np.float32)
+            g_arr = np.zeros(mask_src.shape[:2] + (4,), dtype=np.uint8)
+            g_arr[..., :3] = np.clip(mask[..., None] * glow_rgb[None, None, :], 0, 255).astype(np.uint8)
+            g_arr[..., 3] = 255
+            out_glow = dds_encode(g_arr, has_alpha=False, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024)
+        else:
+            g_arr = np.full((16, 16, 4), [r_g, g_g, b_g, 255], dtype=np.uint8)
+            out_glow = dds_encode(g_arr, has_alpha=False, compressed=compressed)
     elif emissive_bytes:
         if is_ams2_dds(emissive_bytes, require_mips=True):
             out_glow = emissive_bytes
@@ -908,11 +1007,19 @@ def ac_maps_to_ams2(
             out_glow = dds_encode(glow, has_alpha=True, compressed=compressed)
     elif is_light:
         em_max = max(ks_emissive)
-        if diff_rgba is not None:
-            g_arr = diff_rgba.copy()
+        src_diff = raw_diff_rgba if raw_diff_rgba is not None else diff_rgba
+        if src_diff is not None:
+            g_arr = src_diff.copy()
             if em_max > 0.05:
                 scale = np.array([c / em_max for c in ks_emissive], dtype=np.float32)
                 g_arr[..., :3] = np.clip(g_arr[..., :3].astype(np.float32) * scale[None, None, :], 0, 255).astype(np.uint8)
+            if int(src_diff[..., 3].min()) < 245:
+                alpha_f = src_diff[..., 3:4].astype(np.float32) / 255.0
+                g_arr[..., :3] = np.clip(g_arr[..., :3].astype(np.float32) * alpha_f, 0, 255).astype(np.uint8)
+            if float(src_diff[..., :3].std()) > 4.0:
+                dark = src_diff[..., :3].max(axis=-1) < 28
+                if dark.any():
+                    g_arr[dark, :3] = 0
             g_arr[..., 3] = 255
             out_glow = dds_encode(g_arr, has_alpha=False, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024)
         else:
@@ -1031,8 +1138,11 @@ def ac_maps_to_ams2(
         "spec": out_spec,
         "norm": out_norm,
         "glow": out_glow,
+        "fresnel": out_fresnel,
+        "mixed_carbon_vinyls": out_mixed_vinyls,
         "has_normal": has_norm,
         "uv_scale": uv_scale,
+        "uv1_scale": uv1_scale,
         "ao_rgb": ao_rgb,
         "params": {
             "fresnelFactor": fresnel_factor,

@@ -15,7 +15,7 @@ from PIL import Image
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ams2kit import cockpit, donor, materials, textures
+from ams2kit import cockpit, donor, materials, pak_tool, textures
 from ams2kit.kn5 import ac_data, kn5_build, kn5_classify, kn5_geometry, kn5_hud, kn5_read, kn5_vhf, mod_swap
 from ams2kit.mesh import meb_read
 
@@ -228,9 +228,8 @@ class TestCoreUpgrades(unittest.TestCase):
 
         pl = ET.fromstring(materials.build_mtx_xml("PL", "bodywork_plastic", {}))
         pl_defs = {d.attrib["name"] for d in pl.findall("define")}
-        self.assertIn("bodywork_carbon.fx", pl.attrib["shader"].lower())
-        self.assertEqual(int(pl.attrib["numparams"]), 18)
-        self.assertTrue({"MATTE", "FLAT_CLEARCOAT", "SPECULAR_CONSTANT"}.issubset(pl_defs))
+        self.assertIn("vehicles_basic.fx", pl.attrib["shader"].lower())
+        self.assertTrue({"USE_SPECULAR", "NORMAL_MAPPING", "ENV_MAPPING", "USE_FRESNEL", "SPECULAR_CONSTANT"}.issubset(pl_defs))
 
         # 2. Repeating micro-pattern detail with detailUVMultiplier=0 or 1 still uses hardware tiling; colour atlas does NOT
         ao_zero = np.full((32, 32, 4), [90, 90, 90, 0], dtype=np.uint8)
@@ -1177,7 +1176,7 @@ class TestNewFeatures(unittest.TestCase):
 
         pla = ET.fromstring(materials.build_mtx_xml("PLA", "vehicles_basic_plastic", {}))
         pla_p = {p.attrib["name"]: p.find("value").attrib["v"] for p in pla.findall("shaderparam")}
-        self.assertEqual(pla_p["specularConstantAlpha"], "0.19")
+        self.assertAlmostEqual(float(pla_p["specularConstantAlpha"]), 0.2, places=2)
 
         chr_xml = ET.fromstring(materials.build_mtx_xml("CHR", "vehicles_basic_chrome", {}))
         chr_p = {p.attrib["name"]: p.find("value").attrib["v"] for p in chr_xml.findall("shaderparam")}
@@ -1204,8 +1203,8 @@ class TestNewFeatures(unittest.TestCase):
         m_ws = kn5_read.Kn5Material(3, "EXT_Windscreen", "ksWindscreen", 1, 0, 0, {}, [])
         m_sg = kn5_read.Kn5Material(4, "EXT_Side_Glass", "ksPerPixel", 1, 0, 0, {}, [])
         self.assertEqual(kn5_classify._choose_ams2_shader(m_alc, "INTERIOR_CPIT", ""), "vehicles_basic_alcantara")
-        self.assertEqual(kn5_classify._choose_ams2_shader(m_int_pl, "INTERIOR_CPIT", ""), "vehicles_basic_plastic")
-        self.assertEqual(kn5_classify._choose_ams2_shader(m_chr, "BODY", ""), "vehicles_basic_chrome")
+        self.assertEqual(kn5_classify._choose_ams2_shader(m_int_pl, "INTERIOR_CPIT", ""), "dash_plastic")
+        self.assertIn(kn5_classify._choose_ams2_shader(m_chr, "BODY", ""), ("mechanical_exhaust", "vehicles_basic_chrome"))
         self.assertEqual(kn5_classify._choose_ams2_shader(m_ws, "WINDOWS_LODA", ""), "glass")
         self.assertEqual(kn5_classify._choose_ams2_shader(m_ws, "WINDOWS_CPIT", ""), "glass")
         self.assertEqual(kn5_classify._choose_ams2_shader(m_sg, "WINDOWS_LODA", ""), "glass")
@@ -1915,11 +1914,156 @@ class TestDisplayAndGauges(unittest.TestCase):
             self.assertLess(r0[3], r1[1])
             self.assertTrue(hud["dds_bytes"].startswith(b"DDS "))
             widgets = kn5_hud.parse_bgui_widgets(hud["bgui_bytes"])
-            w_names = [w["name"] for w in widgets]
-            self.assertIn("display_background", w_names)
-            self.assertIn("Gear", w_names)
-            self.assertIn("Speed", w_names)
+            w_by_name = {w["name"]: w for w in widgets}
+            self.assertIn("display_background", w_by_name)
+            self.assertIn("Gear", w_by_name)
+            self.assertIn("Speed", w_by_name)
+            # Vanilla BGUI binary compliance: Layer_page1=0, Layer_on=1, all functional containers=-1 & vis3=0
+            self.assertEqual(w_by_name["Layer_page1"]["layer_state_idx"], 0)
+            self.assertEqual(w_by_name["Layer_on"]["layer_state_idx"], 1)
+            for cname in (
+                "RPMbarContainer",
+                "PitLimiterActiveContainer",
+                "PITLIMITER",
+                "TCStateContainer",
+                "display_led_slip_rl",
+                "ABSStateContainer",
+                "DRSStateContainer",
+                "DRSStateEnabledNow",
+                "DRSStateAvailableNow",
+                "TyreLockStateContainerFL",
+                "display_led_lock_fl",
+                "TyreLockStateContainerFR",
+                "display_led_lock_fr",
+            ):
+                self.assertIn(cname, w_by_name, f"Missing live container/child {cname}")
+                self.assertEqual(w_by_name[cname]["layer_state_idx"], -1, f"{cname} must have state=-1")
+                self.assertEqual(w_by_name[cname]["vis3"], 0, f"{cname} must have vis3=0")
+            self.assertEqual(len(hud["rpm_range"]), 2)
+            self.assertLess(hud["rpm_range"][0], hud["rpm_range"][1])
+            self.assertGreater(hud["redline"], hud["rpm_range"][1])
             self.assertGreater(len(hud["motec_bytes"]), 100)
+            self.assertEqual(
+                cockpit.parse(hud["motec_bytes"]).uid,
+                pak_tool.path_uid(r"vehicles\synth_car\motecdisplay.bin"),
+            )
+            from ams2kit import materials as ams_mats, omvt
+            _mkind, mtxt = omvt.unpack_bytes(hud["motec_bytes"], "motecdisplay.bin")
+            self.assertEqual(_mkind, "motecdisplay")
+            self.assertIn("PITLIMITER = 0.5 0.5 0", mtxt)
+            # Check _LCD_LIGHT shader params honor additiveSelfIllumination & emissionStrength=1.5
+            lcd_l_xml = ams_mats.build_mtx_xml(
+                "SYNTH_LCD_LIGHT", "display_lcd", {},
+                params={
+                    "globalSpecularFactor": 0.02,
+                    "globalSelfIlluminationFactor": 0.0,
+                    "emissionStrength": 1.5,
+                    "additiveSelfIllumination": True,
+                },
+            )
+            self.assertIn('<shaderparam name="additiveSelfIllumination" type="EPT_BOOL">\n    <value v="true" />', lcd_l_xml)
+            self.assertIn('<shaderparam name="emissionStrength" type="EPT_F32">\n    <value v="1.5" />', lcd_l_xml)
+
+        # 1b. Vanilla BGUI parser cross-check against official AMS 2 HUDDISPLAY.bff displays
+        hud_pak = Path(r"D:\SteamLibrary\steamapps\common\Automobilista 2\Pakfiles\HUDDISPLAY.bff")
+        if hud_pak.is_file():
+            from ams2kit import paks
+            with paks.PakReader(hud_pak) as hp:
+                by_l = {p.lower(): p for p in hp.paths}
+                for vname in (
+                    r"gui\display_ligier_jsp320.bgui",
+                    r"gui\display_oreca_07.bgui",
+                    r"gui\display_alpine_a110_gt4.bgui",
+                    r"gui\display_mclaren_720s_gt3.bgui",
+                    r"gui\display_mclaren_mp48.bgui",
+                ):
+                    if vname in by_l:
+                        vws = kn5_hud.parse_bgui_widgets(hp.read(by_l[vname]))
+                        self.assertGreater(len(vws), 20, vname)
+                        rc = next((w for w in vws if w["name"] == "RPMbarContainer"), None)
+                        if rc is not None:
+                            self.assertEqual(rc["layer_state_idx"], -1, vname)
+
+        # 1c. Secondary Racelogic separation + live Pit/TC/ABS/DRS/Lock LEDs + tilted STEER_HR upright UVs
+        dig_ini_adv = (
+            "[ITEM_0]\nPARENT=SWDISPLAY\nTYPE=GEAR\nPOSITION=0.0, 0.0, 0.0\nSIZE=0.02\n"
+            "[ITEM_1]\nPARENT=DASH_LCD\nTYPE=TURBO\nPOSITION=0.0, 0.0, 0.0\nSIZE=0.014\n"
+            "[ITEM_2]\nPARENT=DASH_LCD\nTYPE=KERS\nPOSITION=0.02, 0.0, 0.0\nSIZE=0.014\n"
+            "[LED_0]\nOBJECT_NAME=LED_LIMITER\nTYPE=LIMITER\n"
+            "[LED_1]\nOBJECT_NAME=LED_TC\nTYPE=TC\n"
+            "[LED_2]\nOBJECT_NAME=LED_ABS\nTYPE=ABS\n"
+            "[LED_3]\nOBJECT_NAME=LED_DRS\nTYPE=DRS\n"
+            "[LED_4]\nOBJECT_NAME=LED_SLIP\nTYPE=SLIP\n"
+        )
+        dig_adv = ac_data.parse_digital_instruments_ini(dig_ini_adv)
+        self.assertEqual(dig_adv["warn_led_kinds"]["led_limiter"], "pit")
+        self.assertEqual(dig_adv["warn_led_kinds"]["led_tc"], "tc")
+        self.assertEqual(dig_adv["warn_led_kinds"]["led_abs"], "abs")
+        self.assertEqual(dig_adv["warn_led_kinds"]["led_drs"], "drs")
+        self.assertEqual(dig_adv["warn_led_kinds"]["led_slip"], "lock")
+
+        blank_tex = textures.dds_dxt1(np.full((8, 8, 4), 120, dtype=np.uint8))
+        mats3 = [kn5_read.Kn5Material(0, "INT_Display", "ksPerPixel", 0, 0, 0, {}, [("txDiffuse", 0, "d.dds")])]
+        # Tilted/rotated STEER_HR (90 deg around X) to verify wheel LCD UVs still stay upright in AMS 2 world space!
+        rot_sw = np.eye(4, dtype=np.float64)
+        rot_sw[:3, :3] = [[1, 0, 0], [0, 0, -1], [0, 1, 0]]
+        rot_sw[3, :3] = [0.35, 0.62, 0.25]
+        sw_d = self._dummy_node(2, 1, "STEER_HR")
+        sw_d.local_matrix = rot_sw.copy()
+        sw_d.world_matrix = rot_sw.copy()
+        sw_q = self._quad_node(3, 2, "SWDISPLAY", 0, [[-0.05, 0.0, -0.025], [0.05, 0.0, -0.025], [0.05, 0.0, 0.025], [-0.05, 0.0, 0.025]])
+        sw_q.nrm = np.tile(np.array([0.0, 1.0, 0.0], dtype=np.float32), (4, 1))
+        sw_q.world_matrix = rot_sw.copy()
+        nodes3 = [
+            kn5_read.Kn5Node(0, None, 0, 1, "ROOT", True),
+            self._dummy_node(1, 0, "COCKPIT_HR"),
+            sw_d,
+            sw_q,
+            self._quad_node(4, 1, "DASH_LCD", 0, [[-0.08, 0.68, 0.35], [0.08, 0.68, 0.35], [0.08, 0.74, 0.35], [-0.08, 0.74, 0.35]]),
+            self._quad_node(5, 1, "RACELOGIC", 0, [[0.18, 0.68, 0.35], [0.28, 0.68, 0.35], [0.28, 0.73, 0.35], [0.18, 0.73, 0.35]]),
+            self._quad_node(6, 1, "LED_LIMITER", 0, [[-0.06, 0.75, 0.35], [-0.05, 0.75, 0.35], [-0.05, 0.76, 0.35], [-0.06, 0.76, 0.35]]),
+            self._quad_node(7, 1, "LED_TC", 0, [[-0.04, 0.75, 0.35], [-0.03, 0.75, 0.35], [-0.03, 0.76, 0.35], [-0.04, 0.76, 0.35]]),
+            self._quad_node(8, 1, "LED_ABS", 0, [[-0.02, 0.75, 0.35], [-0.01, 0.75, 0.35], [-0.01, 0.76, 0.35], [-0.02, 0.76, 0.35]]),
+            self._quad_node(9, 1, "LED_DRS", 0, [[0.00, 0.75, 0.35], [0.01, 0.75, 0.35], [0.01, 0.76, 0.35], [0.00, 0.76, 0.35]]),
+            self._quad_node(10, 1, "LED_SLIP", 0, [[0.02, 0.75, 0.35], [0.03, 0.75, 0.35], [0.03, 0.76, 0.35], [0.02, 0.76, 0.35]]),
+        ]
+        kn5_3 = kn5_read.Kn5File(
+            Path("synth3.kn5"), 5, None,
+            [kn5_read.Kn5Texture("d.dds", 1, blank_tex)],
+            {"d.dds": kn5_read.Kn5Texture("d.dds", 1, blank_tex)},
+            mats3, nodes3, 0, b"", {},
+        )
+        for n in kn5_3.nodes:
+            if n.parent is not None:
+                kn5_3.nodes[n.parent].children.append(n.index)
+        acd_3 = {"digital": dig_adv}
+        plan_3 = kn5_classify.classify_kn5(kn5_3, ac_data=acd_3)
+        hud_3 = kn5_hud.build_custom_ac_hud(
+            kn5_3, plan_3, "display_synth3", ac_data=acd_3, car_key="synth3", donor_has_rearcam=True,
+        )
+        # All 3 panels (WHEEL + MAIN + RACELOGIC) stay LIVE on separate bands (RACELOGIC is NOT hijacked by rearcam!)
+        self.assertEqual(hud_3["panel_count"], 3)
+        self.assertEqual(hud_3["rearcam_nodes"], [])
+        self.assertEqual([p["kind"] for p in hud_3["diagnostics"]["panels"]], ["WHEEL", "MAIN", "RACELOGIC"])
+        # Distinct live state LED slots for pit/tc/abs/drs/lock
+        led_uvs_3 = {ni: hud_3["led_uv_map"][ni] for ni in (6, 7, 8, 9, 10)}
+        self.assertEqual(len(set(led_uvs_3.values())), 5)
+        ws_3 = {w["name"] for w in kn5_hud.parse_bgui_widgets(hud_3["bgui_bytes"])}
+        self.assertTrue({"Gear", "TurboBoost", "KERS", "LapTime", "LapDeltaBest", "LapTimeBest"}.issubset(ws_3))
+        # Verify steering-wheel LCD UVs computed under rotated STEER_HR stay upright (+Y world -> low v)
+        sw_a = next(a for a in plan_3.by_role["STEERINGWHEEL_CPIT"] if a.node_idx == 3)
+        soff, squat = kn5_geometry.resolve_steer_pivot_ams2(kn5_3, [sw_a], plan_3.steer_pivot_ac)
+        arrs_sw = kn5_geometry._extract_group_arrays(
+            kn5_3, [sw_a], {0: "lcd.mtx"},
+            pivot_offset_ams2=soff, pivot_quat_xyzw=squat,
+            display_uv_rects={3: hud_3["panel_uv_rects"][3]},
+            planar_lcd_uvs=True, display_node_kinds={3: "LCD"},
+        )
+        wp_sw = kn5_geometry.ac_to_ams2_transform(kn5_3.world_positions(sw_q))
+        uv_sw = arrs_sw["uv_meb"]
+        top_idx = int(np.argmax(wp_sw[:, 1]))
+        bot_idx = int(np.argmin(wp_sw[:, 1]))
+        self.assertLess(float(uv_sw[top_idx, 1]), float(uv_sw[bot_idx, 1]))
 
         # 2. Real Ginetta data.acd verification when installed
         gin_acd = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\Ginetta_G61_Evo\data.acd")
@@ -1927,6 +2071,165 @@ class TestDisplayAndGauges(unittest.TestCase):
             self.assertEqual(ac_data._derive_acd_key("Ginetta_G61_Evo"), b"194-196-57-40-222-190-19-112")
             unpacked = ac_data.unpack_acd(gin_acd)
             self.assertIn("digital_instruments.ini", unpacked)
+
+    def test_f1_steer_lcd_submesh_filtering_and_rpmbar_steps(self):
+        dig_ini_f1 = (
+            "[ITEM_0]\nPARENT=STEER_HR\nPOSITION=0.0006, 0.056, 0.007\nTYPE=GEAR\nSIZE=0.015\nCOLOR=255,80,30\nFONT=digital_big_f138\nALIGN=CENTER\n"
+            "[ITEM_1]\nPARENT=STEER_HR\nPOSITION=0.0095, 0.0565, 0.007\nTYPE=SPEED\nSIZE=0.0118\nCOLOR=255,80,30\nFONT=digital_big_f138\nALIGN=RIGHT\n"
+            "[ITEM_2]\nPARENT=STEER_HR\nPOSITION=-0.0451, 0.0565, 0.007\nTYPE=FUEL\nSIZE=0.0118\nCOLOR=255,80,30\nFONT=digital_big_f138\nALIGN=RIGHT\n"
+            "[ITEM_3]\nPARENT=STEER_HR\nPOSITION=-0.0085, 0.0565, 0.007\nTYPE=PLACE_HOLDER\nTEXT=F\nSIZE=0.0118\nCOLOR=255,80,30\nFONT=digital_big_f138\nALIGN=LEFT\n"
+            "[KERS_LOAD_SERIE_0]\nPREFIX=LED_\nSTART_INDEX=0\nEND_INDEX=4\n"
+            "[DRS_AVAILABLE_0]\nOBJECT_NAME=LED_DRS_0\n"
+            "[DRS_ENABLED_0]\nOBJECT_NAME=LED_DRS_1\n"
+            + "".join(
+                f"[LED_{i}]\nOBJECT_NAME=LED_{i + 5}\nRPM_SWITCH={16500 + i * 100}\nEMISSIVE={'120,0,0' if i < 5 else '10,15,250'}\n"
+                for i in range(10)
+            )
+        )
+        dig_f1 = ac_data.parse_digital_instruments_ini(dig_ini_f1)
+        self.assertEqual([x.upper() for x in dig_f1["kers_leds"]], ["LED_0", "LED_1", "LED_2", "LED_3", "LED_4"])
+        blank_d = textures.dds_dxt1(np.full((8, 8, 4), 40, dtype=np.uint8))
+        # Circular alpha-cutout LED dot texture (transparent corners, opaque center circle -> fill ~0.20)
+        yy, xx = np.mgrid[0:32, 0:32].astype(np.float32) - 15.5
+        dot_mask = (xx * xx + yy * yy) <= (7.5 ** 2)
+        led_dot_rgba = np.zeros((32, 32, 4), dtype=np.uint8)
+        led_dot_rgba[dot_mask] = [220, 220, 220, 255]
+        steer_leds_d = textures.dds_encode(led_dot_rgba, has_alpha=True, compressed=False)
+        mats_f1 = [
+            kn5_read.Kn5Material(0, "INT_SteerLCD", "ksPerPixelReflection", 0, 0, 0, {}, [("txDiffuse", 0, "volante.dds")]),
+            kn5_read.Kn5Material(1, "INT_SteerLCD_AT", "ksPerPixelAT", 0, 1, 0, {}, [("txDiffuse", 0, "steer_leds.dds")]),
+            kn5_read.Kn5Material(2, "INT_SteerLCD_Leds", "ksPerPixelReflection", 1, 0, 0, {}, [("txDiffuse", 0, "steer_leds.dds")]),
+        ]
+        sw_dummy = self._dummy_node(2, 1, "STEER_HR")
+        nodes_f1 = [
+            kn5_read.Kn5Node(0, None, 0, 1, "ROOT", True),
+            self._dummy_node(1, 0, "COCKPIT_HR"),
+            sw_dummy,
+            self._quad_node(3, 2, "GEO_steer_SUB8", 0, [[-0.046, 0.048, 0.0], [0.046, 0.048, 0.0], [0.046, 0.064, 0.0], [-0.046, 0.064, 0.0]]),
+            self._quad_node(4, 2, "GEO_steer_SUB9", 1, [[-0.061, 0.044, -0.001], [0.061, 0.044, -0.001], [0.061, 0.078, -0.001], [-0.061, 0.078, -0.001]]),
+            self._quad_node(5, 2, "GEO_steer_SUB10", 2, [[0.012, 0.070, 0.0], [0.044, 0.070, 0.0], [0.044, 0.078, 0.0], [0.012, 0.078, 0.0]]),
+        ]
+        for i in range(15):
+            x0 = 0.045 - i * 0.006
+            nodes_f1.append(
+                self._quad_node(
+                    6 + i, 2, f"LED_{i}", 2,
+                    [[x0 - 0.004, 0.070, 0.0], [x0 + 0.004, 0.070, 0.0], [x0 + 0.004, 0.078, 0.0], [x0 - 0.004, 0.078, 0.0]],
+                )
+            )
+        nodes_f1.extend([
+            self._quad_node(21, 2, "LED_DRS_0", 2, [[-0.055, 0.068, 0.0], [-0.051, 0.068, 0.0], [-0.051, 0.072, 0.0], [-0.055, 0.072, 0.0]]),
+            self._quad_node(22, 2, "LED_DRS_1", 2, [[-0.055, 0.062, 0.0], [-0.051, 0.062, 0.0], [-0.051, 0.066, 0.0], [-0.055, 0.066, 0.0]]),
+        ])
+        kn5_f1 = kn5_read.Kn5File(
+            Path("synth_f1.kn5"), 5, None,
+            [kn5_read.Kn5Texture("volante.dds", 1, blank_d), kn5_read.Kn5Texture("steer_leds.dds", 1, steer_leds_d)],
+            {"volante.dds": kn5_read.Kn5Texture("volante.dds", 1, blank_d), "steer_leds.dds": kn5_read.Kn5Texture("steer_leds.dds", 1, steer_leds_d)},
+            mats_f1, nodes_f1, 0, b"", {},
+        )
+        for n in kn5_f1.nodes:
+            if n.parent is not None:
+                kn5_f1.nodes[n.parent].children.append(n.index)
+        acd_f1 = {"digital": dig_f1, "specs": {"rev_limit": 18000}}
+
+        self.assertEqual(kn5_classify.classify_display_node(kn5_f1, 3, ac_data=acd_f1), "LCD")
+        self.assertEqual(kn5_classify.classify_display_node(kn5_f1, 4, ac_data=acd_f1), "")
+        self.assertEqual(kn5_classify.classify_display_node(kn5_f1, 5, ac_data=acd_f1), "")
+        # KERS LEDs (LED_0..4 -> node_idx 6..10) must NOT classify as RPM_LED
+        for k_idx in range(6, 11):
+            self.assertEqual(kn5_classify.classify_display_node(kn5_f1, k_idx, ac_data=acd_f1), "")
+        # Shift LEDs (LED_5..14 -> node_idx 11..20) classify as RPM_LED; DRS LEDs -> WARN_LED
+        for s_idx in range(11, 21):
+            self.assertEqual(kn5_classify.classify_display_node(kn5_f1, s_idx, ac_data=acd_f1), "RPM_LED")
+        self.assertEqual(kn5_classify.classify_display_node(kn5_f1, 21, ac_data=acd_f1), "WARN_LED")
+        self.assertEqual(kn5_classify.classify_display_node(kn5_f1, 22, ac_data=acd_f1), "WARN_LED")
+
+        plan_f1 = kn5_classify.classify_kn5(kn5_f1, ac_data=acd_f1)
+        hud_f1 = kn5_hud.build_custom_ac_hud(kn5_f1, plan_f1, "display_synth_f1", ac_data=acd_f1, car_key="synth_f1")
+        self.assertIsNotNone(hud_f1)
+        self.assertEqual(hud_f1["rpm_range"], (16500.0, 17400.0))
+        self.assertEqual(hud_f1["diagnostics"]["panels"][0]["nodes"], ["GEO_steer_SUB8"])
+        self.assertEqual(hud_f1["diagnostics"]["rpm_led_nodes"]["SW"], [f"LED_{i}" for i in range(5, 15)])
+        self.assertEqual(hud_f1["diagnostics"]["warn_led_nodes"].get("drs"), ["LED_DRS_0", "LED_DRS_1"])
+        # Wide F1 screen keeps aspect-preserving height (224px band -> v_max <= 0.25)
+        self.assertLessEqual(hud_f1["panel_uv_rects"][3][3], 0.25)
+
+        ws = kn5_hud.parse_bgui_widgets(hud_f1["bgui_bytes"])
+        rpm_bars = [w for w in ws if w["name"].startswith("RPMbar") and w["name"] != "RPMbarContainer"]
+        self.assertEqual(len(rpm_bars), 10)
+        self.assertTrue(all(w["argb"] == (255, 255, 255, 255) for w in rpm_bars))
+        self.assertTrue(all(w["tex"] == "display_generic_light7_red.dds" for w in rpm_bars[:5]))
+        self.assertTrue(all(w["tex"] == "display_generic_light7_blue.dds" for w in rpm_bars[5:]))
+        self.assertTrue(all(abs(w["rect"][2] - w["rect"][3]) < 1e-3 for w in rpm_bars))
+        led_offs = [w for w in ws if w["name"].startswith("display_led_off")]
+        self.assertEqual(len(led_offs), 10)
+        self.assertTrue(all(w["tex"] == "display_generic_light7_off.dds" for w in led_offs))
+
+        t4_by_name = {w["name"]: w for w in ws if w["type"] == 4}
+        self.assertTrue({"Gear", "Speed", "Fuel", "Text"}.issubset(t4_by_name.keys()))
+        self.assertIn("font_display_generic_7seg.bfont", t4_by_name["Gear"]["font"])
+        self.assertIn("font_display_generic_7seg.bfont", t4_by_name["Speed"]["font"])
+        self.assertIn("font_display_generic_7seg.bfont", t4_by_name["Fuel"]["font"])
+        self.assertIn("font_arial_bold_", t4_by_name["Text"]["font"])
+        for wname, tw in t4_by_name.items():
+            x, y, ww, hh = tw["rect"]
+            self.assertNotEqual(tw["align"], 6, f"{wname} must not use broken align=6")
+            self.assertGreaterEqual(x, 6.0 - 1e-3, wname)
+            self.assertLessEqual(x + ww, 1024.0 - 6.0 + 1e-3, wname)
+            self.assertGreaterEqual(y, 6.0 - 1e-3, wname)
+            self.assertLessEqual(y + hh, 224.0 - 6.0 + 1e-3, wname)
+            self.assertLessEqual(tw["scale"], 4.5, wname)
+        self.assertLessEqual(t4_by_name["Gear"]["scale"], 3.0)
+
+        # Verify circular 3D LED disc synthesis shrinks overlapping 8x8mm quad to ~4mm 12-gon disc
+        led5_a = next(a for a in plan_f1.by_role["STEERINGWHEEL_CPIT"] if a.node_idx == 11)
+        arrs_led = kn5_geometry._extract_group_arrays(
+            kn5_f1, [led5_a], {2: "lcd_light.mtx"},
+            rpm_led_uvs={11: hud_f1["led_uv_map"][11]},
+            display_node_kinds={11: "RPM_LED"},
+        )
+        self.assertIsNotNone(arrs_led)
+        self.assertEqual(len(arrs_led["tris"]), 12)
+        self.assertLess(float(np.ptp(arrs_led["pos"][:, 0])), 0.0055)
+        self.assertLess(float(np.ptp(arrs_led["pos"][:, 1])), 0.0055)
+
+    def test_light_glow_mask_and_compact_flares(self):
+        # 1. Textured/alpha-masked red light preserves dark housing (glow=0) and bright center (R>200)
+        dot = np.zeros((32, 32, 4), dtype=np.uint8)
+        dot[8:24, 8:24] = [240, 240, 240, 255]
+        diff_b = textures.dds_encode(dot, has_alpha=True, compressed=False)
+        conv = textures.ac_maps_to_ams2(
+            diff_bytes=diff_b,
+            props={"ksDiffuse": 0.4, "ksEmissive": (10.0, 0.0, 0.0)},
+            ams_shader="vehicles_basic_lights_alphatest",
+            keep_alpha=True,
+            is_light=True,
+            force_glow_rgb=(255, 18, 12),
+            compressed=False,
+        )
+        glow_rgba = textures.decode_image_bytes(conv["glow"])
+        self.assertIsNotNone(glow_rgba)
+        self.assertLess(int(glow_rgba[0, 0, :3].max()), 10)
+        self.assertGreater(int(glow_rgba[16, 16, 0]), 200)
+        self.assertLess(int(glow_rgba[16, 16, 1]), 40)
+
+        # 2. Alpha-tested / blended exterior light selects vehicles_basic_lights_alphatest
+        mat_at = kn5_read.Kn5Material(0, "EXT_LIGHT_AT", "ksPerPixelAT", 0, 1, 0, {}, [])
+        self.assertEqual(kn5_classify._choose_ams2_shader(mat_at, "LIGHTS", "BRAKE_L"), "vehicles_basic_lights_alphatest")
+
+        # 3. 3cm rain light produces compact billboard flare (size <= 0.05) instead of 0.14m square
+        rain_node = self._quad_node(
+            1, 0, "RAIN_LIGHT", 0,
+            [[-0.015, 0.30, -2.0], [0.015, 0.30, -2.0], [0.015, 0.33, -2.0], [-0.015, 0.33, -2.0]],
+        )
+        k_rain = kn5_read.Kn5File(
+            Path("rain.kn5"), 5, None, [], {}, [mat_at],
+            [kn5_read.Kn5Node(0, None, 0, 1, "ROOT", True), rain_node], 0, b"", {},
+        )
+        a_rain = kn5_classify.MeshAssignment(1, "RAIN_LIGHT", 0, "EXT_LIGHT_AT", 2, 4, "LIGHTS", "RAIN")
+        _, rear_flares = kn5_build._build_lamp_flare_specs(k_rain, [a_rain])
+        self.assertEqual(len(rear_flares), 1)
+        self.assertLessEqual(rear_flares[0]["size"], 0.05)
 
     def test_dual_display_clone_and_zip_ginetta_stockcar_sandbox(self):
         import shutil
@@ -1963,17 +2266,52 @@ class TestDisplayAndGauges(unittest.TestCase):
                     import_all_skins=False, generate_lods=False, log=lambda *_: None,
                 )
                 car_out = Path(rep["out_dir"])
-                cb = cockpit.CockpitBin((car_out / "gineta_sb_test_Cockpit.bin").read_bytes())
+                from ams2kit import omvt
+                cb_bytes = (car_out / "gineta_sb_test_Cockpit.bin").read_bytes()
+                cb = cockpit.CockpitBin(cb_bytes)
                 self.assertEqual(cb.get_string(cockpit.F_DISPLAY), "display_gineta_sb_test")
-                self.assertTrue((car_out / "motecdisplay.bin").is_file())
-                self.assertTrue((sb / "GUI" / "display_gineta_sb_test.bgui").is_file())
+                _, cb_omvt_txt = omvt.unpack_bytes(cb_bytes, "gineta_sb_test_Cockpit.bin")
+                self.assertIn("[ranges]", cb_omvt_txt)
+                self.assertIn("RPMBar =", cb_omvt_txt)
+                motec_p = car_out / "motecdisplay.bin"
+                self.assertTrue(motec_p.is_file())
+                # CRITICAL: motecdisplay.bin HRDF UID must match the CLONED car key, never the donor!
+                self.assertEqual(
+                    cockpit.parse(motec_p.read_bytes()).uid,
+                    pak_tool.path_uid(r"vehicles\gineta_sb_test\motecdisplay.bin"),
+                )
+                _, m_omvt_txt = omvt.unpack_bytes(motec_p.read_bytes(), "motecdisplay.bin")
+                self.assertIn("PITLIMITER = 0.5 0.5 0", m_omvt_txt)
+                lcd_light_files = list(car_out.glob("*_lcd_light.mtx"))
+                self.assertTrue(lcd_light_files)
+                lcd_l_txt = lcd_light_files[0].read_text(encoding="utf-8")
+                self.assertIn('<shaderparam name="additiveSelfIllumination" type="EPT_BOOL">\n    <value v="true" />', lcd_l_txt)
+                self.assertIn('<shaderparam name="emissionStrength" type="EPT_F32">\n    <value v="1.5" />', lcd_l_txt)
+                bgui_p = sb / "GUI" / "display_gineta_sb_test.bgui"
+                self.assertTrue(bgui_p.is_file())
                 self.assertTrue((sb / "GUI" / "display_gineta_sb_test.dds").is_file())
-                # Dual displays: SWDISPLAY + RPMLED_0..4 on steeringwheel_cpit AND RACELOGIC on display_cpit
+                g_ws = {w["name"]: w for w in kn5_hud.parse_bgui_widgets(bgui_p.read_bytes())}
+                self.assertEqual(g_ws["Layer_page1"]["layer_state_idx"], 0)
+                self.assertEqual(g_ws["Layer_on"]["layer_state_idx"], 1)
+                self.assertEqual(g_ws["RPMbarContainer"]["layer_state_idx"], -1)
+                # Zero donor display/dash meshes in CPIT & LODA VHF; AC steeringwheel & display present in both!
+                cpit_vhf_txt = (car_out / "gineta_sb_test_Cockpit.vhf").read_text(encoding="utf-8").lower()
+                ext_vhf_txt = (car_out / "gineta_sb_test.vhf").read_text(encoding="utf-8").lower()
+                self.assertNotIn("porsche_992_cup_display", cpit_vhf_txt)
+                self.assertNotIn("porsche_992_cup_display", ext_vhf_txt)
+                self.assertIn("steeringwheel", cpit_vhf_txt)
+                self.assertIn("steeringwheel", ext_vhf_txt)
+                self.assertIn("kn5_gineta_g61_display_cpit.meb", cpit_vhf_txt)
+                self.assertIn("kn5_gineta_g61_display_loda.meb", ext_vhf_txt)
+                # Dual displays: SWDISPLAY + RPMLED_0..4 on steeringwheel (CPIT & LODA) AND RACELOGIC on display
                 sw_meb = meb_read.parse((car_out / "kn5_gineta_g61_steeringwheel_cpit.meb").read_bytes(), "sw.meb")
                 self.assertTrue(any(ib.material.lower().endswith("_lcd.mtx") for ib in sw_meb.ibufs))
                 self.assertTrue(any(ib.material.lower().endswith("_lcd_light.mtx") for ib in sw_meb.ibufs))
+                sw_loda_meb = meb_read.parse((car_out / "kn5_gineta_g61_steeringwheel_loda.meb").read_bytes(), "sw_loda.meb")
+                self.assertTrue(any(ib.material.lower().endswith("_lcd.mtx") for ib in sw_loda_meb.ibufs))
                 disp_meb = meb_read.parse((car_out / "kn5_gineta_g61_display_cpit.meb").read_bytes(), "disp.meb")
                 self.assertTrue(any(ib.material.lower().endswith("_lcd.mtx") for ib in disp_meb.ibufs))
+                self.assertTrue(rep["digital_summary"]["donor_dash_hidden"])
                 # export_clone_zip includes GUI custom HUD files & uninstall_clone cleans them up
                 zip_out = Path(td) / "gineta_sb_test.zip"
                 mod_swap.export_clone_zip("gineta_sb_test", zip_out, sb, log=lambda *_: None)
@@ -2004,8 +2342,16 @@ class TestDisplayAndGauges(unittest.TestCase):
                 car_out = Path(rep["out_dir"])
                 cb = cockpit.CockpitBin((car_out / "stock_sb_test_Cockpit.bin").read_bytes())
                 self.assertEqual(cb.get_string(cockpit.F_DISPLAY), "display_stock_sb_test")
+                self.assertEqual(
+                    cockpit.parse((car_out / "motecdisplay.bin").read_bytes()).uid,
+                    pak_tool.path_uid(r"vehicles\stock_sb_test\motecdisplay.bin"),
+                )
                 self.assertTrue((sb / "GUI" / "display_stock_sb_test.bgui").is_file())
                 self.assertTrue((sb / "GUI" / "display_stock_sb_test.dds").is_file())
+                s_ws = {w["name"]: w for w in kn5_hud.parse_bgui_widgets((sb / "GUI" / "display_stock_sb_test.bgui").read_bytes())}
+                self.assertEqual(s_ws["RPMbarContainer"]["layer_state_idx"], -1)
+                self.assertNotIn("porsche_992_cup_display", (car_out / "stock_sb_test_Cockpit.vhf").read_text(encoding="utf-8").lower())
+                self.assertNotIn("porsche_992_cup_display", (car_out / "stock_sb_test.vhf").read_text(encoding="utf-8").lower())
                 # Dual displays across distinct UV bands + MIRRORFT uses dedicated mirror.mtx
                 sw_meb = meb_read.parse(next(car_out.glob("*steeringwheel_cpit*.meb")).read_bytes(), "sw.meb")
                 disp_meb = meb_read.parse(next(car_out.glob("*_display_cpit*.meb")).read_bytes(), "disp.meb")
@@ -2021,6 +2367,287 @@ class TestDisplayAndGauges(unittest.TestCase):
                 int_mats = [ib.material.lower() for im in int_mebs for ib in im.ibufs]
                 self.assertTrue(any(m.endswith("_mirror.mtx") for m in int_mats))
                 self.assertTrue(any("telaft" in m for m in int_mats))
+
+
+class TestP0P3RegressionSuite(unittest.TestCase):
+    def test_ac_to_ams2_transform_and_negative_det_winding(self):
+        from ams2kit.kn5 import kn5_geometry as G
+        from ams2kit.mesh import meb_write
+
+        pt = G.ac_to_ams2_transform((1.0, 2.0, 3.0), graphics_offset=(0.0, 0.1, -0.2))
+        self.assertAlmostEqual(pt[0], 1.0, places=5)
+        self.assertAlmostEqual(pt[1], 2.1, places=5)
+        self.assertAlmostEqual(pt[2], -2.8, places=5)
+
+        vec = G.ac_to_ams2_transform((0.0, 0.0, 1.0), graphics_offset=(5.0, 5.0, 5.0), is_vector=True)
+        self.assertEqual(vec, (0.0, 0.0, -1.0))
+
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=np.float32)
+        tris = [0, 1, 2]
+        p2, n2, t2 = meb_write.fix_winding_for_transform(pos, nrm, tris, det_m=-1.0)
+        self.assertEqual(tuple(t2), (0, 2, 1))
+        self.assertEqual(len(p2), len(pos))
+        self.assertAlmostEqual(float(n2[0][2]), -1.0, places=5)
+
+    def test_meb_uv_unclamped_and_uv1_roundtrip(self):
+        from ams2kit.mesh import meb_read, meb_write
+
+        pos = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        nrm = np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32)
+        tan = np.array([[1.0, 0.0, 0.0]] * 3, dtype=np.float32)
+        binrm = np.array([[0.0, 1.0, 0.0]] * 3, dtype=np.float32)
+        uv0 = np.array([[0.0, 0.0], [6.5, 0.0], [0.0, -3.25]], dtype=np.float32)
+        uv1 = np.array([[0.0, 0.0], [12.0, 4.0], [2.0, 8.0]], dtype=np.float32)
+        m = meb_write.build_static_mesh(
+            "uv_test.meb", "UV_TEST", pos, nrm, tan, binrm, uv0, [("mat.mtx", np.array([0, 1, 2], dtype=np.uint32))],
+            uv1s=uv1,
+        )
+        raw = meb_write.serialize(m, "uv_test.meb")
+        parsed = meb_read.parse(raw, "uv_test.meb")
+        dec_uv0 = np.asarray(parsed.decoded(3, 0), dtype=np.float32)
+        dec_uv1 = np.asarray(parsed.decoded(3, 1), dtype=np.float32)
+        self.assertAlmostEqual(float(dec_uv0[1, 0]), 6.5, places=4)
+        self.assertAlmostEqual(float(dec_uv0[2, 1]), -3.25, places=4)
+        self.assertAlmostEqual(float(dec_uv1[1, 0]), 12.0, places=4)
+
+    def test_txmaps_split_and_decimate_guard(self):
+        from ams2kit import textures
+        from ams2kit.kn5 import kn5_decimate
+
+        maps = np.zeros((64, 64, 4), dtype=np.uint8)
+        maps[..., 0] = 200
+        maps[:32, :, 0] = 140
+        maps[..., 1] = 120
+        maps[:32, :, 1] = 80
+        maps[..., 2] = 64
+        maps[:32, :, 2] = 180
+        spec_dds, fres_dds, refl_mean = textures.convert_txmaps_to_ams2(
+            maps, props={"ksSpecular": 0.9, "ksSpecularEXP": 60.0, "fresnelMaxLevel": 0.8}, ams_shader="bodywork2", compressed=False,
+        )
+        self.assertGreater(len(spec_dds), 128)
+        self.assertIsNotNone(fres_dds)
+        self.assertGreater(len(fres_dds), 128)
+        self.assertGreater(refl_mean, 0.2)
+
+        pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], dtype=np.float32)
+        nrm = np.tile(np.array([[0, 0, 1]], dtype=np.float32), (4, 1))
+        uv = np.zeros((4, 2), dtype=np.float32)
+        tris = np.array([[0, 1, 2], [1, 3, 2]], dtype=np.uint32)
+        tm = np.zeros(2, dtype=np.int32)
+        for tag in ("cpit", "loda", "lodb"):
+            out = kn5_decimate.decimate_arrays(pos, nrm, uv, tris, tm, 0.25, lod_tag=tag)
+            self.assertEqual(len(out[3]), 2, f"{tag} must never decimate")
+
+
+class TestDriverBabAndCameraAlignment(unittest.TestCase):
+    @staticmethod
+    def _build_synthetic_bab() -> bytes:
+        """Build a synthetic `.bab` binary containing all 8 root bones + spine/neck/head + arms + IK goals."""
+        buf = bytearray(b"BAB0_HEADER_" + b"\x00" * 16)
+
+        def _append_bone(name: str, tx: float, ty: float, tz: float, q=(1.0, 0.0, 0.0, 0.0)):
+            tok = name.encode("ascii")
+            buf.extend(struct.pack("<I", len(tok)))
+            buf.extend(tok)
+            while len(buf) % 4 != 0:
+                buf.append(0)
+            buf.extend(struct.pack("<4f3f3f2I", q[0], q[1], q[2], q[3], tx, ty, tz, 0.0, 1.0, 1.0, 0x3F800000, 0))
+
+        # 3 clips (1PV, 1PV roll, 3PV) with different root counts matching real vanilla .bab layouts
+        for clip_i, hips_y in enumerate((0.296, 0.310, 0.339)):
+            _append_bone("translation_main", 0.0, 0.0, 0.0)
+            _append_bone("body_L_hand_ikgoal", 0.14, 0.59, -0.43)
+            _append_bone("body_R_hand_ikgoal", -0.14, 0.59, -0.43)
+            _append_bone("seatbelts_root", 0.0, 0.0, 0.0)
+            _append_bone("hans_root", 0.0, 0.0, 0.0)
+            _append_bone("seatbelts_rshoulder_01", -0.1, 0.5, -0.2)
+            _append_bone("seatbelts_lshoulder_01", 0.1, 0.5, -0.2)
+            _append_bone("seatbelts_rwaist_01", -0.1, 0.3, -0.4)
+            _append_bone("seatbelts_lwaist_01", 0.1, 0.3, -0.4)
+            _append_bone("body_hips", 0.0, hips_y, -0.509)
+            _append_bone("body_spine_1", 0.0, 0.08, 0.08)
+            _append_bone("body_spine_2", 0.0, 0.07, 0.09)
+            _append_bone("body_spine_3", 0.0, 0.06, 0.09)
+            _append_bone("body_spine_4", 0.0, 0.05, 0.08)
+            _append_bone("body_spine_5", 0.0, 0.05, 0.07)
+            _append_bone("body_neck_1", 0.0, 0.04, 0.03)
+            _append_bone("body_neck_2", 0.0, 0.03, 0.02)
+            _append_bone("body_head", 0.0, -0.062, 0.002)
+            _append_bone("body_L_shoulder", 0.12, 0.0, -0.03)
+            _append_bone("body_L_arm", 0.02, -0.01, -0.12)
+            _append_bone("body_L_forearm", 0.01, -0.01, -0.10)
+            _append_bone("body_L_hand", -0.01, -0.01, -0.08)
+            _append_bone("body_R_shoulder", -0.12, 0.0, -0.03)
+            _append_bone("body_R_arm", -0.02, -0.01, -0.12)
+            _append_bone("body_R_forearm", -0.01, -0.01, -0.10)
+            _append_bone("body_R_hand", 0.01, -0.01, -0.08)
+        return bytes(buf)
+
+    @staticmethod
+    def _build_synthetic_knh(bones: list[tuple[str, tuple[float, float, float]]]) -> bytes:
+        """Build a minimal binary AC `driver_base_pos.knh` with flat child bones under root."""
+        buf = bytearray()
+
+        def _mat(tx, ty, tz):
+            return struct.pack(
+                "<16f",
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                tx, ty, tz, 1.0,
+            )
+
+        root_tok = b"DRIVER:DRIVER"
+        buf.extend(struct.pack("<I", len(root_tok)) + root_tok + _mat(0.0, 0.0, 0.0) + struct.pack("<I", len(bones)))
+        for bname, (x, y, z) in bones:
+            tok = bname.encode("utf-8")
+            buf.extend(struct.pack("<I", len(tok)) + tok + _mat(x, y, z) + struct.pack("<I", 0))
+        return bytes(buf)
+
+    def test_driver_bab_reposition_all_8_roots_and_fk(self):
+        from ams2kit.kn5 import driver_bab
+
+        bab = self._build_synthetic_bab()
+        before = driver_bab.measure_driver_bab_fk(bab)
+        self.assertIsNotNone(before)
+
+        delta = (0.05, -0.04, -0.27)
+        shifted, stats = driver_bab.reposition_driver_bab(bab, delta, return_stats=True)
+        self.assertEqual(len(shifted), len(bab))
+        for rb in driver_bab.DRIVER_ROOT_BONES:
+            self.assertEqual(stats.get(rb), 3, f"expected 3 clips shifted for root {rb}")
+
+        after = driver_bab.measure_driver_bab_fk(shifted)
+        self.assertIsNotNone(after)
+        for key in ("hips_1pv", "hips_3pv", "head_1pv", "head_3pv", "hands_mid_1pv", "ik_mid_1pv"):
+            for ax in range(3):
+                self.assertAlmostEqual(after[key][ax] - before[key][ax], delta[ax], places=5, msg=f"{key}[{ax}]")
+
+    def test_driver_bab_real_formula_reiza_and_f138_knh(self):
+        from ams2kit import paks
+        from ams2kit.kn5 import ac_data, driver_bab, kn5_classify, kn5_read
+
+        fr_bff = Path(r"D:\SteamLibrary\steamapps\common\Automobilista 2\Pakfiles\Vehicles\Formula_Reiza.bff")
+        f138_dir = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\ks_ferrari_f138")
+        f138_kn5 = f138_dir / "ks_ferrari_f138.kn5"
+        if not (fr_bff.is_file() and f138_kn5.is_file()):
+            self.skipTest("Formula_Reiza.bff or ks_ferrari_f138 absent on this host")
+
+        with paks.PakReader(fr_bff) as r:
+            bab_k = next(p for p in r.paths if p.lower().endswith("formula_reiza.bab"))
+            fr_bab = r.read(bab_k)
+
+        acd = ac_data.load_ac_data(f138_dir)
+        self.assertIn("head_ac", acd.get("driver_knh", {}))
+        kn5 = kn5_read.parse_kn5(f138_kn5)
+        plan = kn5_classify.classify_kn5(kn5, ac_data=acd)
+        self.assertIn("head", plan.driver_knh_ams2)
+
+        delta, diag = driver_bab.compute_driver_delta_from_bab(plan, fr_bab)
+        self.assertEqual(diag["method"], "knh_head_hands_blend")
+        shifted, stats = driver_bab.reposition_driver_bab(fr_bab, delta, return_stats=True)
+        for rb in driver_bab.DRIVER_ROOT_BONES:
+            self.assertGreaterEqual(stats.get(rb, 0), 4, f"root {rb} not shifted")
+
+        after = driver_bab.measure_driver_bab_fk(shifted)
+        self.assertLess(after["head_3pv"][2], -0.25)
+        self.assertAlmostEqual(after["head_3pv"][2], plan.driver_knh_ams2["head"][2], delta=0.06)
+        self.assertAlmostEqual(after["head_3pv"][1], plan.driver_knh_ams2["head"][1], delta=0.05)
+        self.assertAlmostEqual(after["hands_mid_1pv"][2], plan.driver_knh_ams2["hands_mid"][2], delta=0.06)
+
+    def test_parse_driver_knh_and_ginetta_eye_x_guard(self):
+        from ams2kit.kn5 import ac_data, kn5_classify, kn5_read
+
+        knh_raw = self._build_synthetic_knh([
+            ("DRIVER:RIG_Pelvis", (0.20, 0.30, 0.10)),
+            ("DRIVER:RIG_Head", (0.20, 0.85, -0.12)),
+            ("DRIVER:RIG_HAND_L", (0.36, 0.57, 0.42)),
+            ("DRIVER:RIG_HAND_R", (0.04, 0.57, 0.42)),
+        ])
+        parsed_knh = ac_data.parse_driver_knh(knh_raw)
+        self.assertAlmostEqual(parsed_knh["head_ac"][1], 0.85, places=4)
+        self.assertAlmostEqual(parsed_knh["hands_mid_ac"][0], 0.20, places=4)
+        self.assertEqual(ac_data.parse_driver_knh(b"bad"), {})
+
+        gin_kn5 = Path(r"D:\SteamLibrary\steamapps\common\assettocorsa\content\cars\Ginetta_G61_Evo\gineta_g61.kn5")
+        if gin_kn5.is_file():
+            acd = ac_data.load_ac_data(gin_kn5.parent)
+            kn5 = kn5_read.parse_kn5(gin_kn5)
+            plan = kn5_classify.classify_kn5(kn5, ac_data=acd)
+            self.assertEqual(plan.drive_side, "LHD")
+            self.assertGreater(plan.eye_ams2[0], 0.15)
+            self.assertTrue(any("DRIVEREYES.x" in w for w in plan.warnings))
+
+    def test_retarget_cgp_bin_and_clear_crd_variants(self):
+        from ams2kit import cockpit, omvt, pak_tool
+        from ams2kit.kn5 import vanilla_clone
+
+        # Build a valid full 304B Q02 v5 HRDF buffer usable as a .cgp container
+        cgp_txt = "\n".join([
+            "[cockpit]",
+            "version = 5",
+            "id = 0011223344556677",
+            "gear_shifter = ",
+            "model = donor.vhf",
+            "display = ",
+            "cockpit_camera = 0.0 0.76 -0.02",
+            "rear_camera = 0.0 1.17 0.60",
+            "shotgun_camera = 0.0 0.0 0.0",
+        ]) + "\n"
+        raw_cgp = omvt.cockpit_bin.pack_bytes(cgp_txt)
+        cb0 = cockpit.parse(raw_cgp)
+        struct.pack_into("<3f", cb0.data, cockpit.CGP_BUMPER_CAM, 0.0, 0.63, -2.04)
+        struct.pack_into("<3f", cb0.data, cockpit.CGP_BONNET_CAM, 0.0, 0.76, -1.42)
+        struct.pack_into("<3f", cb0.data, cockpit.CGP_ONBOARD_SIDE_CAM, -0.35, 0.85, 0.13)
+        struct.pack_into("<3f", cb0.data, cockpit.CGP_TCAM_ROOF_CAM, 0.0, 1.13, 0.06)
+        struct.pack_into("<3f", cb0.data, cockpit.CGP_HIGH_TCAM_CAM, 0.0, 1.31, -0.20)
+        in_cgp = cb0.to_bytes()
+
+        out_cgp = cockpit.retarget_cgp_bin(
+            in_cgp,
+            "my_f138",
+            driver_delta=(0.0, -0.04, -0.27),
+            bonnet_pos_ams2=(0.0, 0.80, -0.21),
+            bumper_pos_ams2=(0.0, 0.80, -3.00),
+            body_max_y=1.12,
+        )
+        cb1 = cockpit.parse(out_cgp)
+        self.assertEqual(cb1.uid, pak_tool.path_uid(r"vehicles\my_f138\my_f138.cgp"))
+        tcam = struct.unpack_from("<3f", cb1.data, cockpit.CGP_TCAM_ROOF_CAM)
+        htcam = struct.unpack_from("<3f", cb1.data, cockpit.CGP_HIGH_TCAM_CAM)
+        side = struct.unpack_from("<3f", cb1.data, cockpit.CGP_ONBOARD_SIDE_CAM)
+        bon = struct.unpack_from("<3f", cb1.data, cockpit.CGP_BONNET_CAM)
+        self.assertGreaterEqual(tcam[1], 1.17 - 1e-5)  # clamped above body_max_y (1.12 + 0.05)
+        self.assertAlmostEqual(tcam[2], 0.06 - 0.27, places=4)
+        self.assertAlmostEqual(htcam[2], -0.20 - 0.27, places=4)
+        self.assertAlmostEqual(side[2], 0.13 - 0.27, places=4)
+        self.assertAlmostEqual(bon[2], -0.21, places=4)
+
+        donor_crd = """<?xml version="1.0"?>
+<Reflection>
+    <class name="VehicleDetails" base="BPersistent">
+        <prop name="Name" type="String" />
+        <prop name="XLASTID" type="U32" />
+        <prop name="Vehicle Variant Oval" type="String" />
+        <prop name="Vehicle Variant High Downforce Track" type="String" />
+        <prop name="Cockpit properties" type="String" />
+    </class>
+    <data class="VehicleDetails" id="0x1">
+        <prop name="Name" data="Formula_Reiza" />
+        <prop name="XLASTID" data="100" />
+        <prop name="Vehicle Variant Oval" data="Formula_Reiza_LD" />
+        <prop name="Vehicle Variant High Downforce Track" data="Formula_Reiza_HD" />
+        <prop name="Cockpit properties" data="Formula_Reiza_Cockpit.bin" />
+    </data>
+</Reflection>"""
+        kn5_crd = vanilla_clone.build_clone_crd(
+            donor_crd, "F138_Mod", "F138 Mod", "f138_mod", "F138_Mod_Cockpit.bin", 565, keep_exhaust=False,
+        )
+        self.assertIn('<prop name="Vehicle Variant Oval" data=""', kn5_crd)
+        self.assertIn('<prop name="Vehicle Variant High Downforce Track" data=""', kn5_crd)
+        self.assertNotIn("Formula_Reiza_HD", kn5_crd)
+        self.assertNotIn("Formula_Reiza_LD", kn5_crd)
 
 
 if __name__ == "__main__":

@@ -86,3 +86,47 @@ def node_spheres(vhf_text):
         c = [float(v) for v in sph.get('Centre').split()][:3]
         out[fn] = (c[0], c[1], c[2], float(sph.get('Radius')))
     return out
+
+
+def find_animated_nodes(vhf_text):
+    """Extract animated / locator node metadata (wheels, discs, calipers, steering, suspension, flares, display, driver)."""
+    root = _parse(vhf_text)
+    mats = {}
+    for m in root.iter('MATRIX'):
+        mid = str(m.get('id', '0'))
+        off = [float(v) for v in m.get('Offset', '0 0 0').split()[:3]]
+        q = [float(v) for v in m.get('Orientation', '0 0 0 1').split()[:4]]
+        mats[mid] = {
+            'offset': tuple(off) if len(off) == 3 else (0.0, 0.0, 0.0),
+            'orientation': tuple(q) if len(q) == 4 else (0.0, 0.0, 0.0, 1.0),
+            'scale': float(m.get('Scale', '1')),
+            'parent': m.get('parent'),
+        }
+
+    out = {}
+    for node in root.iter('NODE'):
+        ntype = node.get('type', '')
+        name = node.get('Name', '')
+        if not name or ntype == 'HIERARCHY':
+            continue
+        nu = name.upper()
+        if not any(k in nu for k in (
+            'WHEEL', 'TIRE', 'TYRE', 'DISC', 'CALIPER', 'STEERINGWHEEL',
+            'SUSP', 'LIGHTGLOW', 'DISPLAY', 'DRIVER', 'GEARSHIFT', 'CAMERA', 'HEAD',
+        )):
+            continue
+        mid = str(node.get('MatrixNumber', '0'))
+        res = node.find('RESOURCE')
+        fn = res.get('Filename', '') if res is not None else ''
+        m_info = mats.get(mid, {'offset': (0.0, 0.0, 0.0), 'orientation': (0.0, 0.0, 0.0, 1.0), 'scale': 1.0, 'parent': None})
+        out[nu] = {
+            'name': name,
+            'type': ntype,
+            'matrix_id': mid,
+            'userflags': int(node.get('userflags', '0')) if node.get('userflags') else 0,
+            'filename': fn,
+            'offset': m_info['offset'],
+            'orientation': m_info['orientation'],
+            'scale': m_info['scale'],
+        }
+    return out
