@@ -902,6 +902,8 @@ def _reposition_driver_bab_in_dir(
     car_info: dict,
     delta_xyz: tuple[float, float, float],
     *,
+    hand_err_l: tuple[float, float, float] | None = None,
+    hand_err_r: tuple[float, float, float] | None = None,
     src_bab_bytes: bytes | None = None,
     src_bab_path: Path | None = None,
     cdv_paths: list[Path] | None = None,
@@ -910,13 +912,12 @@ def _reposition_driver_bab_in_dir(
     created_files: list | None = None,
     log=print,
 ) -> bool:
-    """Shift the driver `.bab` referenced by `<car>.cdv` (or Animation/Driver/<driver_char>/).
-
-    If the `.cdv` points to a vanilla `.bab` inside a pak (or to another car's driver `.bab`),
-    extracts/copies it to `Animation/Driver/<car_key>/<car_key>.bab`, shifts all 8 root bones,
-    and retargets `<car>.cdv` so AMS 2 loads this car's repositioned driver without affecting others.
-    """
-    if sum(abs(float(x)) for x in delta_xyz) <= 1e-4:
+    """Shift the driver `.bab` referenced by `<car>.cdv` and retarget arms via 2-bone IK to the AC steering wheel."""
+    has_root = sum(abs(float(x)) for x in delta_xyz) > 1e-4
+    el = hand_err_l or (0.0, 0.0, 0.0)
+    er = hand_err_r or (0.0, 0.0, 0.0)
+    has_ik = (sum(abs(float(x)) for x in el) + sum(abs(float(x)) for x in er)) >= 0.004
+    if not has_root and not has_ik:
         return False
     car_key = (car_info.get("car_folder") or car_info.get("name") or "").strip().lower()
     drv_stem = (car_info.get("driver_char") or car_info.get("name") or "").strip()
@@ -933,7 +934,9 @@ def _reposition_driver_bab_in_dir(
     if not src_bab_bytes:
         return False
 
-    patched, stats = driver_bab.reposition_driver_bab(src_bab_bytes, delta_xyz, return_stats=True)
+    patched, stats = driver_bab.reposition_and_retarget_driver_bab(
+        src_bab_bytes, delta_xyz, hand_err_l=hand_err_l, hand_err_r=hand_err_r, return_stats=True,
+    )
     if patched == src_bab_bytes:
         return False
 
@@ -967,9 +970,12 @@ def _reposition_driver_bab_in_dir(
             except Exception as e:
                 log(f"aviso: no se pudo redirigir {cdv_p.name}: {e}")
 
-    n_roots = len(stats)
-    n_hits = sum(stats.values())
-    log(f"piloto reposicionado a AC ({n_roots} raíces, {n_hits} poses, Δ={tuple(round(v, 3) for v in delta_xyz)}) -> {dst_bab.name}")
+    ik_st = stats.get("_arm_ik") or {}
+    root_items = {k: v for k, v in stats.items() if k != "_arm_ik"}
+    n_roots = len(root_items)
+    n_hits = sum(root_items.values())
+    ik_msg = f", IK brazos={ik_st.get('anim_frames', 0)} frames" if ik_st.get("static_sides") else ""
+    log(f"piloto reposicionado a AC ({n_roots} raíces, {n_hits} poses{ik_msg}, Δ={tuple(round(v, 3) for v in delta_xyz)}) -> {dst_bab.name}")
     return True
 
 
@@ -1496,6 +1502,7 @@ def _emit_kn5_3d_into_car(
     mat_prefix: str,
     resolved_skin: str | None,
     all_skins: list | None = None,
+    preserve_skin_order: bool = False,
     loaded_lods: list | None = None,
     ac_data: dict | None = None,
     orig_ext_vhf_text: str = "",
@@ -1528,6 +1535,7 @@ def _emit_kn5_3d_into_car(
         compressed_dds=compressed_dds, max_tex_dim=max_tex_dim,
         bake_detail=bake_detail, skin_dir=resolved_skin,
         all_skins=all_skins,
+        preserve_skin_order=preserve_skin_order,
         extra_lods=loaded_lods,
         ac_data=ac_data,
         stem_prefix=f"{mat_prefix}_", log=log,
@@ -1641,6 +1649,17 @@ def _emit_kn5_3d_into_car(
             if vhf_name_prefix:
                 suf = "" if len(grps) == 1 else f"{gi + 1}"
                 g["name"] = f"{vhf_name_prefix}{suf}_LOD0".upper()
+                src_pref = f"{mat_prefix}_{tag}".upper()
+                dst_pref = f"{vhf_name_prefix}{suf}".upper()
+                for ld in g.get("lods") or []:
+                    if ld.get("name", "").upper().startswith(src_pref):
+                        ld["name"] = dst_pref + ld["name"][len(src_pref):]
+                    for pt in ld.get("parts") or []:
+                        if pt.get("name", "").upper().startswith(src_pref):
+                            pt["name"] = dst_pref + pt["name"][len(src_pref):]
+        if rkind == "steer":
+            for g in grps:
+                g["flat_shared_matrix"] = True
         if has_ac_lods and lod_items_getter is not None:
             KB.append_ac_lod_mebs(
                 grps, loaded_lods, extra_lod_mats, lod_items_getter,
@@ -1848,12 +1867,11 @@ def _emit_kn5_3d_into_car(
     ):
         if not items:
             return
-        chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
         subs = []
         eff_q = extract_quat if extract_quat is not None else quat
-        for ci, ch in enumerate(chunks, start=1):
-            arrs0 = G._extract_group_arrays(
-                kn5, ch, mat_paths, pivot_offset_ams2=offset, pivot_quat_xyzw=eff_q,
+        if group_split and len(items) > 0:
+            arrs_all = G._extract_group_arrays(
+                kn5, items, mat_paths, pivot_offset_ams2=offset, pivot_quat_xyzw=eff_q,
                 force_material=force_mat, node_force_materials=extra_node_mats,
                 mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales, mat_ao_maps=mat_ao_maps,
                 mat_paths_nonlight=mat_paths_nonlight, mat_paths_redlight=mat_paths_redlight,
@@ -1862,11 +1880,26 @@ def _emit_kn5_3d_into_car(
                 planar_lcd_uvs=planar_lcd, rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
                 graphics_offset=graphics_offset,
             )
-            if arrs0 is None:
-                continue
-            sub_list = G._split_arrays_by_verts(arrs0, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
-            for si, arrs in enumerate(sub_list, start=1):
-                subs.append((ci, si, len(sub_list), arrs))
+            if G.can_fit_single_meb(arrs_all, max_verts=65000, max_tris_per_mat=65000):
+                subs = [(1, 1, 1, arrs_all)]
+        if not subs:
+            chunks = G.partition_assignments(items, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
+            for ci, ch in enumerate(chunks, start=1):
+                arrs0 = G._extract_group_arrays(
+                    kn5, ch, mat_paths, pivot_offset_ams2=offset, pivot_quat_xyzw=eff_q,
+                    force_material=force_mat, node_force_materials=extra_node_mats,
+                    mat_uv_scales=mat_uv_scales, mat_uv1_scales=mat_uv1_scales, mat_ao_maps=mat_ao_maps,
+                    mat_paths_nonlight=mat_paths_nonlight, mat_paths_redlight=mat_paths_redlight,
+                    mirror_mat_ids=mirror_mat_ids, mirror_nodes=mirror_nodes, mirror_slots=mirror_slots,
+                    node_z_nudges=node_z_nudges, display_uv_rect=disp_rect, display_uv_rects=disp_rects,
+                    planar_lcd_uvs=planar_lcd, rpm_led_uvs=led_uvs, display_node_kinds=disp_kinds,
+                    graphics_offset=graphics_offset,
+                )
+                if arrs0 is None:
+                    continue
+                sub_list = G._split_arrays_by_verts(arrs0, max_verts=G.MAX_VERTS_PER_MEB, max_tris=G.MAX_TRIS_PER_MEB)
+                for si, arrs in enumerate(sub_list, start=1):
+                    subs.append((ci, si, len(sub_list), arrs))
 
         uf = uflags_override if uflags_override is not None else (2147483680 if rkind == "needle" else 2147483696)
         part_entries = []
@@ -1914,12 +1947,18 @@ def _emit_kn5_3d_into_car(
                     f"{vhf_name_prefix}_cpit".upper() if vhf_name_prefix
                     else (f"{car_vhf_tag}_{tag}_cpit".upper() if (tag == "steeringwheel" or rkind == "needle") else f"{mat_prefix}_{tag}_cpit".upper())
                 )
+                flat_shared = bool(rkind == "steer")
+                if flat_shared:
+                    base_p = re.sub(r"_CPIT$", "", grp_name, flags=re.I)
+                    for pi, pt in enumerate(part_entries, start=1):
+                        pt["name"] = grp_name if pi == 1 else f"{base_p}_P{pi}_CPIT"
                 cpit_objs.append({
                     "name": grp_name,
                     "filename": part_entries[0]["filename"],
                     "dmg_filename": part_entries[0].get("dmg_filename"),
                     "sphere": uni or part_entries[0]["sphere"],
                     "offset": offset, "quat": quat, "userflags": uf,
+                    "flat_shared_matrix": flat_shared,
                     "parts": part_entries,
                 })
 
@@ -3011,6 +3050,75 @@ def _unpack_vanilla_clone_assets(
     }
 
 
+def _resolve_skin_slots(skin_slots: list, all_skins_raw: list) -> list[dict]:
+    """Resolve explicit ordered per-slot AC skin assignments into normalized skin dicts."""
+    by_path = {}
+    by_name = {}
+    for s in all_skins_raw or []:
+        sp = str(s.get("path") or "").strip()
+        if sp:
+            try:
+                by_path[str(Path(sp).resolve()).lower()] = s
+            except Exception:
+                pass
+        sn = str(s.get("name") or "").strip()
+        if sn:
+            by_name[sn.lower()] = s
+
+    resolved = []
+    for idx, entry in enumerate(skin_slots or []):
+        custom_name = ""
+        if isinstance(entry, dict):
+            raw_p = str(entry.get("path") or "").strip()
+            custom_name = str(entry.get("name") or "").strip()
+        else:
+            raw_p = str(entry or "").strip()
+
+        if not raw_p or raw_p == "__kn5_internal__":
+            resolved.append({
+                "name": f"kn5_default_{idx + 1}",
+                "display_name": custom_name or f"Default #{idx + 1:02d}",
+                "path": "",
+                "preview": None,
+                "overrides": [],
+                "is_internal": True,
+            })
+            continue
+
+        hit = None
+        try:
+            hit = by_path.get(str(Path(raw_p).resolve()).lower())
+        except Exception:
+            hit = None
+        if hit is None:
+            hit = by_name.get(raw_p.lower()) or by_name.get(Path(raw_p).name.lower())
+
+        if hit is not None:
+            sk = dict(hit)
+            if custom_name:
+                sk["display_name"] = custom_name
+            resolved.append(sk)
+            continue
+
+        sd = Path(raw_p)
+        if not sd.is_dir():
+            raise ModSwapError(f"Carpeta de skin no encontrada para el slot #{idx + 1}: {raw_p}")
+        prev = None
+        for p_cand in ("preview.jpg", "preview.png", "livery.png"):
+            pp = sd / p_cand
+            if pp.is_file():
+                prev = str(pp)
+                break
+        resolved.append({
+            "name": sd.name,
+            "display_name": custom_name or sd.name,
+            "path": str(sd.resolve()),
+            "preview": prev,
+            "overrides": [],
+        })
+    return resolved
+
+
 # ------------------------------------------------------------------ Main Entry Point
 def swap_mod_3d(
     mod_dir,
@@ -3025,6 +3133,7 @@ def swap_mod_3d(
     ac_dir=None,
     skin_dir="auto",
     import_all_skins: bool = True,
+    skin_slots: list = None,
     overrides: dict = None,
     hud_overrides: dict = None,
     compressed_dds: bool = True,
@@ -3091,27 +3200,37 @@ def swap_mod_3d(
 
     all_skins_raw = ac_mod.list_ac_skins(ac_root, [t.name for t in kn5.textures])
     resolved_skin = None
-    if skin_dir == "auto":
-        hit = next((s for s in all_skins_raw if s["overrides"]), all_skins_raw[0] if all_skins_raw else None)
-        if hit:
-            resolved_skin = hit["path"]
-            log(f"skin AC seleccionada automáticamente: {hit['label']} ({', '.join(hit['overrides'][:5])})")
-    elif skin_dir:
-        resolved_skin = str(skin_dir)
-
     active_all_skins = None
-    if import_all_skins and all_skins_raw:
-        # Put user-chosen/auto-selected skin first as Livery #51, then all remaining skins from AC skins/
-        if resolved_skin:
-            rp = str(Path(resolved_skin).resolve())
-            chosen = next((s for s in all_skins_raw if str(Path(s["path"]).resolve()) == rp), None)
-            rest = [s for s in all_skins_raw if str(Path(s["path"]).resolve()) != rp]
-            if chosen is None:
-                chosen = {"name": Path(resolved_skin).name, "display_name": Path(resolved_skin).name, "path": resolved_skin, "preview": None, "overrides": []}
-            active_all_skins = [chosen] + rest
-        else:
-            active_all_skins = list(all_skins_raw)
-        log(f"se importarán {len(active_all_skins)} skins/liveries de AC para el selector de AMS 2")
+    preserve_skin_order = False
+    if skin_slots is not None and len(skin_slots) > 0:
+        active_all_skins = _resolve_skin_slots(skin_slots, all_skins_raw)
+        resolved_skin = active_all_skins[0]["path"] or None
+        preserve_skin_order = True
+        desc = ", ".join(f"#{51 + i} {s['display_name']}" for i, s in enumerate(active_all_skins[:10]))
+        if len(active_all_skins) > 10:
+            desc += "..."
+        log(f"slots de liveries personalizados ({len(active_all_skins)}): {desc}")
+    else:
+        if skin_dir == "auto":
+            hit = next((s for s in all_skins_raw if s["overrides"]), all_skins_raw[0] if all_skins_raw else None)
+            if hit:
+                resolved_skin = hit["path"]
+                log(f"skin AC seleccionada automáticamente: {hit['label']} ({', '.join(hit['overrides'][:5])})")
+        elif skin_dir:
+            resolved_skin = str(skin_dir)
+
+        if import_all_skins and all_skins_raw:
+            # Put user-chosen/auto-selected skin first as Livery #51, then all remaining skins from AC skins/
+            if resolved_skin:
+                rp = str(Path(resolved_skin).resolve())
+                chosen = next((s for s in all_skins_raw if str(Path(s["path"]).resolve()) == rp), None)
+                rest = [s for s in all_skins_raw if str(Path(s["path"]).resolve()) != rp]
+                if chosen is None:
+                    chosen = {"name": Path(resolved_skin).name, "display_name": Path(resolved_skin).name, "path": resolved_skin, "preview": None, "overrides": []}
+                active_all_skins = [chosen] + rest
+            else:
+                active_all_skins = list(all_skins_raw)
+            log(f"se importarán {len(active_all_skins)} skins/liveries de AC para el selector de AMS 2")
 
     eff_hud_ov = dict(hud_overrides) if hud_overrides else (overrides or {}).get("hud_overrides")
     plan = kn5_classify.classify_kn5(kn5, ac_data=acd, overrides=overrides, hud_overrides=eff_hud_ov)
@@ -3240,6 +3359,7 @@ def swap_mod_3d(
             orig_vhf_path, cpit_vhf_path, shadow_p, preserved_groups, using_mod_tyres,
             mat_prefix=mat_prefix, resolved_skin=resolved_skin,
             all_skins=active_all_skins,
+            preserve_skin_order=preserve_skin_order,
             loaded_lods=loaded_lods,
             ac_data=acd,
             orig_ext_vhf_text=orig_vhf_text,
@@ -3319,9 +3439,14 @@ def swap_mod_3d(
                         crd_p.read_text(encoding="utf-8", errors="replace"),
                         cbin_p.read_bytes(), car_folder,
                     )
-        if sum(abs(x) for x in delta_eye) > 1e-4:
+        _hand_err_l = drv_diag.get("hand_err_l") or (0.0, 0.0, 0.0)
+        _hand_err_r = drv_diag.get("hand_err_r") or (0.0, 0.0, 0.0)
+        _need_bab = (sum(abs(x) for x in delta_eye) > 1e-4) or (sum(abs(x) for x in _hand_err_l) + sum(abs(x) for x in _hand_err_r) >= 0.004)
+        if _need_bab:
             _reposition_driver_bab_in_dir(
                 src_root, car_info, delta_eye,
+                hand_err_l=_hand_err_l,
+                hand_err_r=_hand_err_r,
                 src_bab_bytes=donor_bab_bytes,
                 src_bab_path=donor_bab_path,
                 cdv_paths=donor_cdv_paths,
@@ -3356,6 +3481,7 @@ def swap_mod_3d(
             "mtx_count": len(em["mat_res"]["mtx_files"]),
             "dds_count": len(em["mat_res"]["dds_files"]) + 1,
             "liveries_count": len(em["mat_res"].get("liveries") or []) or 1,
+            "liveries_slots": [{"id": int(l["id"]), "name": l["name"], "folder": l.get("folder_name", "")} for l in (em["mat_res"].get("liveries") or [])],
             "ac_lods_used": [t for t, _, _ in loaded_lods],
             "wheel_alignment": wheel_res,
             "cockpit_eye_updated": eye_updated,
@@ -3486,12 +3612,21 @@ def swap_mod_3d(
             eye_updated = bool(align_cockpit_cam)
             log(f"cockpit.bin clonado y redirigido -> {new_cpit_vhf_name}")
 
-            if drv_bab and (sum(abs(x) for x in delta_eye) > 1e-4 or source_kind == "installed"):
+            _hel = drv_diag.get("hand_err_l") or (0.0, 0.0, 0.0)
+            _her = drv_diag.get("hand_err_r") or (0.0, 0.0, 0.0)
+            _need_bab_clone = (
+                sum(abs(x) for x in delta_eye) > 1e-4
+                or (sum(abs(x) for x in _hel) + sum(abs(x) for x in _her) >= 0.004)
+                or source_kind == "installed"
+            )
+            if drv_bab and _need_bab_clone:
                 drv_dir = src_root / "Animation" / "Driver" / new_key
                 drv_dir.mkdir(parents=True, exist_ok=True)
                 created_dirs.append(drv_dir)
                 drv_dst = drv_dir / f"{new_key}.bab"
-                patched_bab, stats = driver_bab.reposition_driver_bab(drv_bab, delta_eye, return_stats=True)
+                patched_bab, stats = driver_bab.reposition_and_retarget_driver_bab(
+                    drv_bab, delta_eye, hand_err_l=_hel, hand_err_r=_her, return_stats=True,
+                )
                 drv_dst.write_bytes(patched_bab)
                 created_files.append(drv_dst)
                 repositioned_driver_char = new_key
@@ -3507,8 +3642,11 @@ def swap_mod_3d(
                         log(f"piloto .cdv redirigido -> animation/driver/{new_key}/{new_key}.bab")
                     except Exception as e:
                         log(f"aviso: no se pudo redirigir {cdv_p.name}: {e}")
-                if sum(abs(x) for x in delta_eye) > 1e-4:
-                    log(f"piloto reposicionado a AC ({len(stats)} raíces, {sum(stats.values())} poses, Δ={tuple(round(v, 3) for v in delta_eye)}) -> {drv_dst.name}")
+                ik_st = stats.get("_arm_ik") or {}
+                root_st = {k: v for k, v in stats.items() if k != "_arm_ik"}
+                if root_st or ik_st.get("static_sides"):
+                    ik_msg = f", IK brazos={ik_st.get('anim_frames', 0)} frames" if ik_st.get("static_sides") else ""
+                    log(f"piloto reposicionado a AC ({len(root_st)} raíces, {sum(root_st.values())} poses{ik_msg}, Δ={tuple(round(v, 3) for v in delta_eye)}) -> {drv_dst.name}")
 
         # 2c. Preserve & copy loose mod tyres into new_car_dir so resizing never touches the original mod
 
@@ -3553,6 +3691,7 @@ def swap_mod_3d(
             new_ext_vhf, new_cpit_vhf, new_shadow, preserved_groups, using_mod_tyres,
             mat_prefix=mat_prefix, resolved_skin=resolved_skin,
             all_skins=active_all_skins,
+            preserve_skin_order=preserve_skin_order,
             loaded_lods=loaded_lods,
             ac_data=acd,
             orig_ext_vhf_text=orig_vhf_text,
@@ -3764,6 +3903,7 @@ def swap_mod_3d(
             "mtx_count": len(em["mat_res"]["mtx_files"]),
             "dds_count": len(em["mat_res"]["dds_files"]) + 1,
             "liveries_count": len(em["mat_res"].get("liveries") or []) or 1,
+            "liveries_slots": [{"id": int(l["id"]), "name": l["name"], "folder": l.get("folder_name", "")} for l in (em["mat_res"].get("liveries") or [])],
             "ac_lods_used": [t for t, _, _ in loaded_lods],
             "wheel_alignment": wheel_res,
             "cockpit_eye_updated": eye_updated,
@@ -3840,6 +3980,7 @@ def swap_mod_3d(
         orig_vhf_path, cpit_vhf_path, shadow_p, preserved_groups, using_mod_tyres,
         mat_prefix=mat_prefix, resolved_skin=resolved_skin,
         all_skins=active_all_skins,
+        preserve_skin_order=preserve_skin_order,
         loaded_lods=loaded_lods,
         ac_data=acd,
         orig_ext_vhf_text=orig_vhf_text,
@@ -3907,9 +4048,14 @@ def swap_mod_3d(
                     crd_p.read_text(encoding="utf-8", errors="replace"),
                     cbin_p.read_bytes(), car_folder,
                 )
-    if sum(abs(x) for x in delta_eye) > 1e-4:
+    _hel_exp = drv_diag_exp.get("hand_err_l") or (0.0, 0.0, 0.0)
+    _her_exp = drv_diag_exp.get("hand_err_r") or (0.0, 0.0, 0.0)
+    _need_bab_exp = (sum(abs(x) for x in delta_eye) > 1e-4) or (sum(abs(x) for x in _hel_exp) + sum(abs(x) for x in _her_exp) >= 0.004)
+    if _need_bab_exp:
         _reposition_driver_bab_in_dir(
             dst_mod, car_info, delta_eye,
+            hand_err_l=_hel_exp,
+            hand_err_r=_her_exp,
             src_bab_bytes=donor_bab_bytes_exp,
             src_bab_path=donor_bab_path_exp,
             cdv_paths=donor_cdv_paths_exp,
@@ -3936,6 +4082,7 @@ def swap_mod_3d(
         "mtx_count": len(em["mat_res"]["mtx_files"]),
         "dds_count": len(em["mat_res"]["dds_files"]) + 1,
         "liveries_count": len(em["mat_res"].get("liveries") or []) or 1,
+        "liveries_slots": [{"id": int(l["id"]), "name": l["name"], "folder": l.get("folder_name", "")} for l in (em["mat_res"].get("liveries") or [])],
         "ac_lods_used": [t for t, _, _ in loaded_lods],
         "wheel_alignment": wheel_res,
         "cockpit_eye_updated": eye_updated,

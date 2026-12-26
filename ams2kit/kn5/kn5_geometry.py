@@ -707,6 +707,7 @@ def resolve_display_mappings(
     lcd_mtx = mat_res.get("lcd_mtx")
     lcd_light_mtx = mat_res.get("lcd_light_mtx") or lcd_mtx
     mirror_mtx = mat_res.get("mirror_mtx")
+    panel_rects = layout.get("panel_uv_rects") or {}
 
     for a in items:
         if a.node_idx in static_nodes:
@@ -718,7 +719,7 @@ def resolve_display_mappings(
             rearcam_items.append(a)
             continue
         dk = classify_display_node(kn5, a.node_idx, ac_data=ac_data)
-        if not dk and a.role == "DISPLAY_CPIT":
+        if not dk and (a.role == "DISPLAY_CPIT" or a.node_idx in panel_rects):
             dk = "LCD"
         if not dk:
             continue
@@ -768,7 +769,6 @@ def resolve_display_mappings(
         if ni in node_kinds:
             led_uv_map[ni] = tuple(rect_v)
 
-    panel_rects = layout.get("panel_uv_rects") or {}
     display_uv_rects = {
         a.node_idx: tuple(panel_rects.get(a.node_idx, lcd_uv))
         for a in lcd_items
@@ -1034,6 +1034,36 @@ def partition_assignments(
     if cur:
         chunks.append(cur)
     return chunks
+
+
+def can_fit_single_meb(
+    arrs: dict | None,
+    max_verts: int = 65000,
+    max_tris_per_mat: int = 65000,
+) -> bool:
+    """Return True if `arrs` welds strictly under `max_verts` and every material stays <= `max_tris_per_mat`."""
+    if arrs is None or not len(arrs.get("tris", ())):
+        return False
+    tris = np.asarray(arrs["tris"], dtype=np.int64)
+    tri_mat = np.asarray(arrs["tri_mat"], dtype=np.int64)
+    for g in np.unique(tri_mat):
+        if int((tri_mat == g).sum()) > max_tris_per_mat:
+            return False
+    if len(arrs["pos"]) <= 30000:
+        return True
+    c_idx = tris.ravel()
+    dump = {
+        "pos": np.asarray(arrs["pos"], dtype=np.float32)[c_idx],
+        "nrm": np.asarray(arrs["nrm"], dtype=np.float32)[c_idx],
+        "vidx": c_idx,
+        "mat": tri_mat.astype(np.int32),
+        "uv0": np.asarray(arrs["uv_meb"], dtype=np.float32)[c_idx],
+        "donor": np.zeros(len(c_idx), dtype=np.int8),
+    }
+    if arrs.get("uv1_meb") is not None:
+        dump["uv1"] = np.asarray(arrs["uv1_meb"], dtype=np.float32)[c_idx]
+    first, _ = meshweld.weld(dump)
+    return len(first) <= max_verts
 
 
 def _split_arrays_by_verts(
@@ -1314,9 +1344,9 @@ def build_meb_from_arrays(
                 m.streams.append(R.Stream(1, 3, 0, uv0.astype("<f4").tobytes()))
                 if uv1 is not None:
                     m.streams.append(R.Stream(1, 3, 1, uv1.astype("<f4").tobytes()))
-                if role_kind in ("body", "windows", "interior", "needle", "steer"):
+                if role_kind in ("body", "windows", "interior", "needle", "steer", "caliper"):
                     # Include TEXCOORD3 (crumple), TEXCOORD2 (bodywork_carbon / livery / rain), and TEXCOORD4
-                    # so bodywork_carbon.fx / bodywork2.fx never read an unbound vertex stream!
+                    # so bodywork_carbon.fx / bodywork2.fx / mechanical_metal / vehicles_basic never read an unbound vertex stream!
                     m.streams.append(R.Stream(0, 3, 3, np.zeros((nv, 1), dtype="<f4").tobytes()))
                     m.streams.append(R.Stream(1, 3, 2, uv0.astype("<f4").tobytes()))
                     m.streams.append(R.Stream(1, 3, 4, np.zeros((nv, 2), dtype="<f4").tobytes()))

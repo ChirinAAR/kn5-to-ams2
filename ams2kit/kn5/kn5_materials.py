@@ -9,6 +9,8 @@ Produces:
 from pathlib import Path
 import re
 
+import numpy as np
+
 from .. import materials as ams_mats, textures as ams_tex
 from .kn5_classify import ClassificationPlan, classify_display_node
 from .kn5_read import Kn5File, resolve_material_csp_overrides
@@ -29,6 +31,7 @@ def convert_materials(
     bake_detail: bool = True,
     skin_dir=None,
     all_skins: list | None = None,
+    preserve_skin_order: bool = False,
     extra_lods: list | None = None,
     ac_data: dict | None = None,
     stem_prefix: str = "",
@@ -75,6 +78,16 @@ def convert_materials(
 
     # Cache already-processed identical raw texture blobs to avoid duplicating DDS across materials
     tex_cache = {}  # key tuple -> pak_path
+
+    # Precompute per-material max UV span across meshes so cylindrical tyre treads vs square rims are distinguished
+    mat_uv_spans = {}
+    for nd in kn5.mesh_nodes():
+        if nd.uv is None or len(nd.uv) < 3 or nd.mat_id < 0:
+            continue
+        u_sp = float(nd.uv[:, 0].max() - nd.uv[:, 0].min())
+        v_sp = float(nd.uv[:, 1].max() - nd.uv[:, 1].min())
+        prev_u, prev_v = mat_uv_spans.get(nd.mat_id, (0.0, 0.0))
+        mat_uv_spans[nd.mat_id] = (max(prev_u, u_sp), max(prev_v, v_sp))
 
     def raw_tex_embedded(name, src_kn5=None):
         if not name:
@@ -145,6 +158,7 @@ def convert_materials(
         ks_diff_r = round(_ep1("ksDiffuse", 0.4), 2)
         ks_amb_r = round(_ep1("ksAmbient", 0.3), 2)
 
+        eff_shader = (csp_ov.get("shader") or km.shader) if csp_ov else km.shader
         conv = ams_tex.ac_maps_to_ams2(
             diff_bytes=diff_b,
             maps_bytes=maps_b,
@@ -163,6 +177,7 @@ def convert_materials(
             detail_name=t_det_name or "",
             diff_name=t_diff_name or "",
             force_glow_rgb=force_glow_rgb,
+            ac_shader=eff_shader,
         )
 
         if record_uv_ao:
@@ -233,7 +248,12 @@ def convert_materials(
         # Normal (use detail normal map key when hardware-tiled detail is active!)
         used_norm_name = t_det_norm_name if (conv.get("uv_scale", 1.0) > 1.01 and t_det_norm_name) else t_norm_name
         if conv["has_normal"] and conv["norm"]:
-            n_key = ("norm", (used_norm_name or f"synth_{mid}").lower())
+            n_key = (
+                "norm",
+                (used_norm_name or f"synth_{mid}").lower(),
+                round(float(conv.get("norm_tile_mult", 1.0)), 2),
+                conv.get("uv_scale", 1.0) > 1.05,
+            )
             if n_key in tex_cache:
                 tex_paths["norm"] = tex_cache[n_key]
             else:
@@ -256,20 +276,60 @@ def convert_materials(
 
         # Wheel, tyre & brake-disc spinning blur textures (`blurredDiffuseTexture` + `blurredSpecularTexture`)
         if ams_sh in ("wheels", "wheels_rim", "tyres", "wheels_translucent", "wheels_disc"):
-            bd_key = ("blur_diff", tex_paths["diff"], (t_blur_name or "").lower())
+            u_sp, v_sp = mat_uv_spans.get(mid, (1.0, 1.0))
+            roll_axis = 0 if v_sp >= u_sp else 1
+            name_tread = any(k in (ml + " " + (t_diff_name or "").lower()) for k in ("tread", "battistrada", "banda", "groove", "slick"))
+            is_uv_tiled = (u_sp > 1.35 or v_sp > 1.35)
+            has_ac_txblur = bool(blur_b) and not blur_is_nm
+
+            def _prop_resize_512(rgba_in: np.ndarray) -> np.ndarray:
+                h_i, w_i = rgba_in.shape[:2]
+                if max(h_i, w_i) <= 512:
+                    return rgba_in
+                sc = 512.0 / float(max(h_i, w_i))
+                nw = max(16, int(round(w_i * sc)))
+                nh = max(16, int(round(h_i * sc)))
+                return ams_tex._resize_rgba(rgba_in, nw, nh)
+
+            bd_key = ("blur_diff", tex_paths["diff"], (t_blur_name or "").lower(), has_ac_txblur, name_tread, is_uv_tiled, roll_axis, keep_alpha)
             if bd_key in tex_cache:
                 tex_paths["blur_diff"] = tex_cache[bd_key]
-            elif blur_b and ams_tex.is_ams2_dds(blur_b, require_mips=True):
-                bp = f"{tex_prefix}_blur_diff.dds"
-                dds_files[bp] = blur_b
-                tex_cache[bd_key] = bp
-                tex_paths["blur_diff"] = bp
+            elif has_ac_txblur:
+                b_info = ams_tex.dds_info(blur_b)
+                if (
+                    b_info is not None
+                    and ams_tex.is_ams2_dds(blur_b, require_mips=True)
+                    and (not max_tex_dim or max(b_info["width"], b_info["height"]) <= max_tex_dim)
+                    and (keep_alpha or b_info["fourcc"] == "DXT1")
+                ):
+                    bp = f"{tex_prefix}_blur_diff.dds"
+                    dds_files[bp] = blur_b
+                    tex_cache[bd_key] = bp
+                    tex_paths["blur_diff"] = bp
+                else:
+                    b_rgba = ams_tex.decode_image_bytes(blur_b)
+                    if b_rgba is not None:
+                        if not keep_alpha:
+                            b_rgba = b_rgba.copy()
+                            b_rgba[..., 3] = 255
+                        bp = f"{tex_prefix}_blur_diff.dds"
+                        dds_files[bp] = ams_tex.dds_encode(
+                            b_rgba, has_alpha=keep_alpha, compressed=compressed_dds,
+                            max_dim=min(max_tex_dim, 1024) if max_tex_dim else 1024,
+                        )
+                        tex_cache[bd_key] = bp
+                        tex_paths["blur_diff"] = bp
+                    else:
+                        tex_paths["blur_diff"] = tex_paths["diff"]
             else:
-                d_rgba = ams_tex.decode_image_bytes(blur_b or conv["diff"])
+                d_rgba = ams_tex.decode_image_bytes(conv["diff"])
                 if d_rgba is not None and min(d_rgba.shape[:2]) >= 64:
-                    if max(d_rgba.shape[:2]) > 512:
-                        d_rgba = ams_tex._resize_rgba(d_rgba, min(512, d_rgba.shape[1]), min(512, d_rgba.shape[0]))
-                    blurred = ams_tex.radial_blur_rgba(d_rgba, steps=20, angle_deg=42.0)
+                    is_rect = (d_rgba.shape[0] != d_rgba.shape[1])
+                    d_rgba = _prop_resize_512(d_rgba)
+                    if (ams_sh == "tyres" and (name_tread or is_rect or is_uv_tiled)) or name_tread or is_rect:
+                        blurred = ams_tex.linear_wrap_blur_rgba(d_rgba, axis=roll_axis, radius_frac=0.05, steps=15)
+                    else:
+                        blurred = ams_tex.radial_blur_rgba(d_rgba, steps=20, angle_deg=42.0)
                     bp = f"{tex_prefix}_blur_diff.dds"
                     dds_files[bp] = ams_tex.dds_encode(blurred, has_alpha=keep_alpha, compressed=compressed_dds)
                     tex_cache[bd_key] = bp
@@ -277,21 +337,25 @@ def convert_materials(
                 else:
                     tex_paths["blur_diff"] = tex_paths["diff"]
 
-            bs_key = ("blur_spec", tex_paths["spec"])
-            if bs_key in tex_cache:
-                tex_paths["blur_spec"] = tex_cache[bs_key]
+            s_rgba = ams_tex.decode_image_bytes(conv["spec"])
+            if s_rgba is None or min(s_rgba.shape[:2]) < 64 or float(s_rgba.std()) < 2.0:
+                tex_paths["blur_spec"] = tex_paths["spec"]
             else:
-                s_rgba = ams_tex.decode_image_bytes(conv["spec"])
-                if s_rgba is not None and min(s_rgba.shape[:2]) >= 64:
-                    if max(s_rgba.shape[:2]) > 512:
-                        s_rgba = ams_tex._resize_rgba(s_rgba, min(512, s_rgba.shape[1]), min(512, s_rgba.shape[0]))
-                    blurred_s = ams_tex.radial_blur_rgba(s_rgba, steps=20, angle_deg=42.0)
+                is_rect_s = (s_rgba.shape[0] != s_rgba.shape[1])
+                use_lin_s = (ams_sh == "tyres" and (name_tread or is_rect_s or is_uv_tiled)) or name_tread or is_rect_s
+                bs_key = ("blur_spec", tex_paths["spec"], use_lin_s, roll_axis)
+                if bs_key in tex_cache:
+                    tex_paths["blur_spec"] = tex_cache[bs_key]
+                else:
+                    s_rgba = _prop_resize_512(s_rgba)
+                    if use_lin_s:
+                        blurred_s = ams_tex.linear_wrap_blur_rgba(s_rgba, axis=roll_axis, radius_frac=0.05, steps=15)
+                    else:
+                        blurred_s = ams_tex.radial_blur_rgba(s_rgba, steps=20, angle_deg=42.0)
                     bsp = f"{tex_prefix}_blur_spec.dds"
                     dds_files[bsp] = ams_tex.dds_encode(blurred_s, has_alpha=True, compressed=compressed_dds)
                     tex_cache[bs_key] = bsp
                     tex_paths["blur_spec"] = bsp
-                else:
-                    tex_paths["blur_spec"] = tex_paths["spec"]
 
         # Double-sided rendering (`EBFCT_NONE`) for thin AC trims, exterior plastics, brake discs, glass, grilles,
         # nets, banners, fabrics, and interior panels so single-sided meshes never pop or turn hollow from reverse angles.
@@ -551,60 +615,94 @@ def convert_materials(
                 "mat_ao_maps": l_ao,
             }
 
-    # Convert ALL AC skins/liveries into per-livery DDS files for AMS 2 `.rcf` selection
+    # Convert AC skins/liveries into per-livery DDS files for AMS 2 `.rcf` selection
     liveries = []
     if all_skins:
-        # Ensure the user's selected skin_dir comes FIRST as LIVERY="51" (default livery in AMS 2)
         ordered_skins = list(all_skins)
-        if skin_dir:
+        # In "import all" mode, put the user's selected primary skin_dir first as LIVERY="51".
+        # When explicit slots were configured (`preserve_skin_order=True`), keep exact slot order.
+        if skin_dir and not preserve_skin_order:
             try:
                 sel_res = Path(skin_dir).resolve()
                 ordered_skins.sort(key=lambda s: 0 if (s.get("path") and Path(s["path"]).resolve() == sel_res) else 1)
             except Exception:
                 pass
-        skin_dds_cache = {}  # (sha1_diff, sha1_maps, ams_sh, keep_alpha, is_light, mat_stem) -> dds_rel
-        for idx, sk in enumerate(ordered_skins):
-            liv_id = 51 + idx
-            sp = Path(sk["path"])
-            s_by_name = {}
-            s_by_stem = {}
+
+        def _scan_skin_files(skin_path) -> tuple[dict, dict]:
+            byname, bystem = {}, {}
+            raw_sp = str(skin_path or "").strip()
+            if not raw_sp:
+                return byname, bystem
+            sp = Path(raw_sp)
             if sp.is_dir():
                 for f in sp.iterdir():
                     if f.is_file() and f.suffix.lower() in (".dds", ".png", ".jpg", ".jpeg", ".tga"):
                         fl = f.name.lower()
                         if fl in ("preview.jpg", "preview.png", "livery.png"):
                             continue
-                        s_by_name[fl] = f
-                        s_by_stem.setdefault(f.stem.lower(), f)
+                        byname[fl] = f
+                        bystem.setdefault(f.stem.lower(), f)
+            return byname, bystem
 
+        slot_scans = [_scan_skin_files(sk.get("path")) for sk in ordered_skins]
+
+        # Pre-scan which base textures are overridden by ANY slot (or the base `skin_dir`) so slots that
+        # omit a texture cleanly revert to the embedded KN5 texture rather than inheriting Slot #1's texture.
+        overridden_base_dds = set()
+        for spec in mat_conv_specs:
+            bd_l = spec["base_diff_dds"].lower()
+            td_l = spec["t_diff_name"].lower()
+            td_st = Path(spec["t_diff_name"]).stem.lower()
+            if td_l in skin_files or td_st in skin_files_by_stem:
+                overridden_base_dds.add(bd_l)
+                continue
+            for s_by_name, s_by_stem in slot_scans:
+                if td_l in s_by_name or td_st in s_by_stem:
+                    overridden_base_dds.add(bd_l)
+                    break
+
+        skin_dds_cache = {}  # (mid, sha1_diff, sha1_maps, ams_sh, keep_alpha, is_light) -> dds_rel
+        used_disp_names: dict[str, int] = {}
+        for idx, (sk, (s_by_name, s_by_stem)) in enumerate(zip(ordered_skins, slot_scans)):
+            liv_id = 51 + idx
             replaces = []
             seen_base_dds = set()
             for spec in mat_conv_specs:
                 bd = spec["base_diff_dds"]
-                if bd.lower() in seen_base_dds:
+                bd_l = bd.lower()
+                if bd_l in seen_base_dds:
                     continue
                 td = spec["t_diff_name"]
                 sf = s_by_name.get(td.lower()) or s_by_stem.get(Path(td).stem.lower())
-                if sf is None:
-                    continue
-                seen_base_dds.add(bd.lower())
-                s_diff_b = sf.read_bytes()
-                # Also allow skin-specific txMaps/txDetail if overridden in THIS skin folder (never leak UI skin_dir!)
                 tm = spec["t_maps_name"]
-                sf_m = (s_by_name.get(tm.lower()) or s_by_stem.get(Path(tm).stem.lower())) if tm else None
-                s_maps_b = sf_m.read_bytes() if sf_m is not None else raw_tex_embedded(tm)
+                tdet = spec["t_det_name"]
+                tdn = spec["t_det_norm_name"]
+                if sf is not None:
+                    seen_base_dds.add(bd_l)
+                    s_diff_b = sf.read_bytes()
+                    sf_m = (s_by_name.get(tm.lower()) or s_by_stem.get(Path(tm).stem.lower())) if tm else None
+                    s_maps_b = sf_m.read_bytes() if sf_m is not None else raw_tex_embedded(tm)
+                    sf_d = (s_by_name.get(tdet.lower()) or s_by_stem.get(Path(tdet).stem.lower())) if tdet else None
+                    s_det_b = sf_d.read_bytes() if sf_d is not None else raw_tex_embedded(tdet)
+                    sf_dn = (s_by_name.get(tdn.lower()) or s_by_stem.get(Path(tdn).stem.lower())) if tdn else None
+                    s_dn_b = sf_dn.read_bytes() if sf_dn is not None else raw_tex_embedded(tdn)
+                elif bd_l in overridden_base_dds:
+                    seen_base_dds.add(bd_l)
+                    s_diff_b = raw_tex_embedded(td)
+                    if s_diff_b is None:
+                        continue
+                    s_maps_b = raw_tex_embedded(tm)
+                    s_det_b = raw_tex_embedded(tdet)
+                    s_dn_b = raw_tex_embedded(tdn)
+                else:
+                    continue
+
                 h_diff = hashlib.sha1(s_diff_b).hexdigest()
                 h_maps = hashlib.sha1(s_maps_b).hexdigest() if s_maps_b else ""
-                ckey = (h_diff, h_maps, spec["ams_sh"], spec["keep_alpha"], spec["is_light"])
+                ckey = (spec["mid"], h_diff, h_maps, spec["ams_sh"], spec["keep_alpha"], spec["is_light"])
                 if ckey in skin_dds_cache:
                     skin_dds_rel = skin_dds_cache[ckey]
                 else:
-                    tdet = spec["t_det_name"]
-                    sf_d = (s_by_name.get(tdet.lower()) or s_by_stem.get(Path(tdet).stem.lower())) if tdet else None
-                    s_det_b = sf_d.read_bytes() if sf_d is not None else raw_tex_embedded(tdet)
-                    tdn = spec["t_det_norm_name"]
-                    sf_dn = (s_by_name.get(tdn.lower()) or s_by_stem.get(Path(tdn).stem.lower())) if tdn else None
-                    s_dn_b = sf_dn.read_bytes() if sf_dn is not None else raw_tex_embedded(tdn)
                     km = spec["km"]
                     conv = ams_tex.ac_maps_to_ams2(
                         diff_bytes=s_diff_b,
@@ -621,15 +719,20 @@ def convert_materials(
                         mat_name=km.name,
                         detail_name=spec["t_det_name"] or "",
                         diff_name=td or "",
+                        ac_shader=km.shader,
                     )
                     skin_dds_rel = f"vehicles\\textures\\{car_key}\\skins\\livery_{liv_id}_{spec['stem']}.dds"
                     dds_files[skin_dds_rel] = conv["diff"]
                     skin_dds_cache[ckey] = skin_dds_rel
                 replaces.append((bd, skin_dds_rel))
 
+            base_nm = str(sk.get("display_name") or sk.get("name") or f"Livery #{idx + 1:02d}").strip()
+            nm_k = base_nm.lower()
+            used_disp_names[nm_k] = used_disp_names.get(nm_k, 0) + 1
+            disp_nm = base_nm if used_disp_names[nm_k] == 1 else f"{base_nm} ({used_disp_names[nm_k]})"
             liveries.append({
                 "id": liv_id,
-                "name": sk.get("display_name") or sk.get("name") or f"Livery #{idx + 1:02d}",
+                "name": disp_nm,
                 "folder_name": sk.get("name", ""),
                 "preview": sk.get("preview"),
                 "replaces": replaces,

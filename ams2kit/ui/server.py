@@ -83,6 +83,19 @@ def _allowed_file(path):
     return any(r == p or r in p.parents for r in roots)
 
 
+def _allowed_skin_preview(path) -> bool:
+    """Allow read-only AC skin preview thumbnails (`.../skins/<skin_folder>/preview.{jpg,png}`)."""
+    try:
+        p = Path(path).resolve()
+    except Exception:
+        return False
+    return (
+        p.is_file()
+        and p.name.lower() in ("preview.jpg", "preview.png", "livery.png")
+        and p.parent.parent.name.lower() == "skins"
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -141,6 +154,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not (_allowed_file(p) and p.is_file()):
                     return self._send(403, {"error": "forbidden"})
                 return self._send(200, p.read_bytes(), mimetypes.guess_type(p.name)[0] or "application/octet-stream")
+            if u.path == "/api/kn5/skin-preview":
+                p = Path(q.get("path", ""))
+                if not _allowed_skin_preview(p):
+                    return self._send(403, {"error": "forbidden"})
+                return self._send(200, p.read_bytes(), mimetypes.guess_type(p.name)[0] or "image/jpeg")
             self._send(404, {"error": "not found"})
         except Exception as e:
             self._send(500, {"error": str(e), "trace": traceback.format_exc()})

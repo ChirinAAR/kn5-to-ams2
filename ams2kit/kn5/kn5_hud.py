@@ -980,12 +980,16 @@ def build_custom_ac_hud(
     sw_lcds = [
         kn5.nodes[a.node_idx] for a in sw_items
         if a.node_idx not in mirror_nodes and a.node_idx not in static_override_nodes
-        and kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"
+        and (
+            lambda dk: dk == "LCD" or (a.node_idx in primary_nodes and dk not in ("RPM_LED", "WARN_LED"))
+        )(kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd))
     ]
     dash_lcds = [
         kn5.nodes[a.node_idx] for a in dash_items
         if a.node_idx not in mirror_nodes and a.node_idx not in static_override_nodes
-        and kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd) == "LCD"
+        and (
+            lambda dk: dk == "LCD" or (a.node_idx in primary_nodes and dk not in ("RPM_LED", "WARN_LED"))
+        )(kn5_classify.classify_display_node(kn5, a.node_idx, ac_data=acd))
     ]
 
     # Separate explicit rear-view camera screens vs live Racelogic/secondary telemetry screens vs static panels
@@ -1097,9 +1101,11 @@ def build_custom_ac_hud(
 
         bg_img = _extract_panel_bg_image(kn5, pan["nodes"], bg_overrides, skin_dir=skin_dir)
         if bg_img is not None:
+            pan["bg_luma"] = float(np.asarray(bg_img, dtype=np.float32)[..., :3].mean())
             resized = bg_img.resize((bw, bh), Image.LANCZOS)
             atlas.paste(resized, (bx, by))
         else:
+            pan["bg_luma"] = 16.0
             draw = ImageDraw.Draw(atlas)
             draw.rectangle([bx + 4, by + 4, bx + bw - 5, by + bh - 5], fill=(16, 18, 22, 255), outline=(48, 54, 64, 255), width=2)
 
@@ -1260,6 +1266,11 @@ def build_custom_ac_hud(
                 pad_y = max(6.0, float(bh) * (0.12 if is_strip else 0.04))
                 ry = max(float(by) + pad_y, min(float(by) + v_bot * float(bh) - h_px * 0.92, float(by + bh) - h_px - pad_y))
         cr, cg, cb = item.get("color") or (255, 255, 255)
+        if max(cr, cg, cb) < 10:
+            if pan.get("bg_luma", 16.0) >= 45.0:
+                cr, cg, cb = (10, 12, 10)
+            else:
+                cr, cg, cb = (240, 240, 240)
         text_widgets.append({
             "name": wname,
             "rect": (round(rx, 2), round(ry, 2), round(w_px, 2), round(h_px, 2)),

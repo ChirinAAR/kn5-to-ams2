@@ -229,9 +229,10 @@ def _emit_part_lods(
     keep_single_node = role_kind in ("wheel", "disc", "caliper", "steer")
     extracted_subs = []
     eff_extract_quat = extract_quat if extract_quat is not None else pivot_quat
-    for ci, ch in enumerate(chunks, start=1):
-        arrs0 = G._extract_group_arrays(
-            kn5, ch, mat_paths,
+
+    if keep_single_node and len(items) > 0:
+        arrs_all = G._extract_group_arrays(
+            kn5, items, mat_paths,
             pivot_offset_ams2=pivot_offset,
             pivot_quat_xyzw=eff_extract_quat,
             force_material=force_material,
@@ -252,11 +253,38 @@ def _emit_part_lods(
             display_node_kinds=display_node_kinds,
             graphics_offset=graphics_offset,
         )
-        if arrs0 is None:
-            continue
-        sub_list = G._split_arrays_by_verts(arrs0, max_verts=max_verts, max_tris=max_tris)
-        for si, arrs in enumerate(sub_list, start=1):
-            extracted_subs.append((ci, si, len(sub_list), arrs))
+        if G.can_fit_single_meb(arrs_all, max_verts=65000, max_tris_per_mat=65000):
+            extracted_subs = [(1, 1, 1, arrs_all)]
+
+    if not extracted_subs:
+        for ci, ch in enumerate(chunks, start=1):
+            arrs0 = G._extract_group_arrays(
+                kn5, ch, mat_paths,
+                pivot_offset_ams2=pivot_offset,
+                pivot_quat_xyzw=eff_extract_quat,
+                force_material=force_material,
+                node_force_materials=node_force_materials,
+                mat_uv_scales=mat_uv_scales,
+                mat_uv1_scales=mat_uv1_scales,
+                mat_ao_maps=mat_ao_maps,
+                mat_paths_nonlight=mat_paths_nonlight,
+                mat_paths_redlight=mat_paths_redlight,
+                mirror_mat_ids=mirror_mat_ids,
+                mirror_nodes=mirror_nodes,
+                mirror_slots=mirror_slots,
+                node_z_nudges=node_z_nudges,
+                display_uv_rect=display_uv_rect,
+                display_uv_rects=display_uv_rects,
+                planar_lcd_uvs=planar_lcd_uvs,
+                rpm_led_uvs=rpm_led_uvs,
+                display_node_kinds=display_node_kinds,
+                graphics_offset=graphics_offset,
+            )
+            if arrs0 is None:
+                continue
+            sub_list = G._split_arrays_by_verts(arrs0, max_verts=max_verts, max_tris=max_tris)
+            for si, arrs in enumerate(sub_list, start=1):
+                extracted_subs.append((ci, si, len(sub_list), arrs))
 
     total_parts = len(extracted_subs)
     vhf_groups = []

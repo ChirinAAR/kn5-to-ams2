@@ -328,6 +328,7 @@ def job(action, body):
                 ac_dir=body.get("ac_dir") or None,
                 skin_dir=body.get("skin_dir") if "skin_dir" in body else "auto",
                 import_all_skins=bool(body.get("import_all_skins", True)),
+                skin_slots=body.get("skin_slots") or None,
                 overrides=body.get("overrides") or None,
                 hud_overrides=body.get("hud_overrides") or None,
                 compressed_dds=bool(body.get("compressed_dds", True)),

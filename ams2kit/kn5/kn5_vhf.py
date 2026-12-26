@@ -136,10 +136,23 @@ def build_exterior_vhf(car_name: str, groups: list) -> str:
     root_sph = root_sph or (0.0, 0.7, 0.0, 3.0)
 
     n_mats = 1 + len(groups)
+    n_subobjects = 0
+    for g in groups:
+        lods = g["lods"]
+        if (
+            len(lods) == 1
+            and lods[0].get("parts")
+            and len(lods[0]["parts"]) > 1
+            and (g.get("flat_shared_matrix") or "STEERINGWHEEL" in str(g.get("name", "")).upper())
+        ):
+            n_subobjects += len(lods[0]["parts"])
+        else:
+            n_subobjects += 1
+
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<CAR Name="{escape(car_name)}" ExporterVersion="ams2kit-kn5 v1.0">',
-        f'    <NODE type="HIERARCHY" Name="Root" MatrixNumber="0" matrices="{n_mats}" subobjects="{len(groups)}">',
+        f'    <NODE type="HIERARCHY" Name="Root" MatrixNumber="0" matrices="{n_mats}" subobjects="{n_subobjects}">',
         f'        {_fmt_sphere(root_sph)}',
         '        <MATRIX id="0" Offset="0.000000 0.000000 0.000000" Orientation="0.000000 0.000000 0.000000 1.000000" Scale="1.000000" />',
     ]
@@ -158,13 +171,34 @@ def build_exterior_vhf(car_name: str, groups: list) -> str:
         lines.append(
             f'        <MATRIX id="{idx}" Offset="{_fmt_vec3(off)}" Orientation="{_fmt_quat(quat)}" Scale="{scale:.6f}" parent="0" />'
         )
-        lines.append(f'        <NODE type="LOD" Name="{escape(g["name"])}" MatrixNumber="{idx}" subobjects="{len(lods)}">')
-        lines.append(f'            {_fmt_sphere(grp_sph)}')
-        for ld in lods:
-            _emit_lod_entry(lines, ld, idx, uflags, indent="            ")
-        dists = _lod_distances_str(len(lods), g.get("distances"))
-        lines.append(f'            <CONTROL Distances="{dists}" />')
-        lines.append('        </NODE>')
+        if (
+            len(lods) == 1
+            and lods[0].get("parts")
+            and len(lods[0]["parts"]) > 1
+            and (g.get("flat_shared_matrix") or "STEERINGWHEEL" in str(g.get("name", "")).upper())
+        ):
+            parts = lods[0]["parts"]
+            base_lod0 = g["name"]
+            base_pref = re.sub(r"_LOD0$", "", base_lod0, flags=re.I)
+            dists = _lod_distances_str(1, g.get("distances"))
+            for pi, pt in enumerate(parts, start=1):
+                lod0_nm = base_lod0 if pi == 1 else f"{base_pref}_P{pi}_LOD0"
+                loda_nm = f"{base_pref}_LODA" if pi == 1 else f"{base_pref}_P{pi}_LODA"
+                pt_entry = {**pt, "name": loda_nm}
+                psph = pt.get("sphere") or grp_sph
+                lines.append(f'        <NODE type="LOD" Name="{escape(lod0_nm)}" MatrixNumber="{idx}" subobjects="1">')
+                lines.append(f'            {_fmt_sphere(psph)}')
+                _emit_lod_entry(lines, pt_entry, idx, uflags, indent="            ")
+                lines.append(f'            <CONTROL Distances="{dists}" />')
+                lines.append('        </NODE>')
+        else:
+            lines.append(f'        <NODE type="LOD" Name="{escape(g["name"])}" MatrixNumber="{idx}" subobjects="{len(lods)}">')
+            lines.append(f'            {_fmt_sphere(grp_sph)}')
+            for ld in lods:
+                _emit_lod_entry(lines, ld, idx, uflags, indent="            ")
+            dists = _lod_distances_str(len(lods), g.get("distances"))
+            lines.append(f'            <CONTROL Distances="{dists}" />')
+            lines.append('        </NODE>')
 
     lines.append('    </NODE>')
     lines.append('</CAR>')
@@ -185,11 +219,16 @@ def build_cockpit_vhf(car_name: str, objects: list) -> str:
         root_sph = _union_sphere(root_sph, (s[0] + off[0], s[1] + off[1], s[2] + off[2], s[3]))
     root_sph = root_sph or (0.0, 0.7, 0.0, 2.5)
 
+    def _is_flat_shared(obj: dict) -> bool:
+        pts = obj.get("parts")
+        return bool(pts and len(pts) > 1 and (obj.get("flat_shared_matrix") or "STEERINGWHEEL" in str(obj.get("name", "")).upper()))
+
     n_mats = 1 + len(objects)
+    n_subobjects = sum(len(o["parts"]) if _is_flat_shared(o) else 1 for o in objects)
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
         f'<CAR Name="{escape(car_name)}_Cockpit" ExporterVersion="ams2kit-kn5 v1.0">',
-        f'    <NODE type="HIERARCHY" Name="Root" MatrixNumber="0" matrices="{n_mats}" subobjects="{len(objects)}">',
+        f'    <NODE type="HIERARCHY" Name="Root" MatrixNumber="0" matrices="{n_mats}" subobjects="{n_subobjects}">',
         f'        {_fmt_sphere(root_sph)}',
         '        <MATRIX id="0" Offset="0.000000 0.000000 0.000000" Orientation="0.000000 0.000000 0.000000 1.000000" Scale="1.000000" />',
     ]
@@ -201,7 +240,16 @@ def build_cockpit_vhf(car_name: str, objects: list) -> str:
         lines.append(
             f'        <MATRIX id="{idx}" Offset="{_fmt_vec3(off)}" Orientation="{_fmt_quat(quat)}" Scale="{scale:.6f}" parent="0" />'
         )
-        _emit_lod_entry(lines, o, idx, uflags, indent="        ")
+        if _is_flat_shared(o):
+            parts = o["parts"]
+            base_nm = o["name"]
+            base_pref = re.sub(r"_CPIT$", "", base_nm, flags=re.I)
+            for pi, pt in enumerate(parts, start=1):
+                pnm = base_nm if pi == 1 else f"{base_pref}_P{pi}_CPIT"
+                pt_entry = {**pt, "name": pnm}
+                _emit_lod_entry(lines, pt_entry, idx, uflags, indent="        ")
+        else:
+            _emit_lod_entry(lines, o, idx, uflags, indent="        ")
     lines.append('    </NODE>')
     lines.append('</CAR>')
     lines.append('')

@@ -543,17 +543,44 @@ def radial_blur_rgba(rgba: np.ndarray, steps: int = 16, angle_deg: float = 36.0)
         return arr.copy()
     from PIL import Image
     im = Image.fromarray(arr, "RGBA")
+    mask_im = Image.new("L", (w, h), 255)
     base_f = arr.astype(np.float32)
     acc = np.zeros(arr.shape, dtype=np.float32)
     for i in range(steps):
         ang = -angle_deg * 0.5 + (angle_deg * i / max(1, steps - 1))
         rot = np.asarray(im.rotate(ang, resample=Image.BILINEAR), dtype=np.float32)
-        # Keep original pixels where rotation left empty black corners (alpha == 0 in opaque input)
-        if arr[..., 3].min() > 240:
-            mask = (rot[..., 3:4] > 0.5)
-            rot = np.where(mask, rot, base_f)
+        rot_mask = np.asarray(mask_im.rotate(ang, resample=Image.BILINEAR), dtype=np.uint8)
+        rot = np.where((rot_mask >= 128)[..., None], rot, base_f)
         acc += rot
     return np.clip(acc / steps + 0.5, 0, 255).astype(np.uint8)
+
+
+def linear_wrap_blur_rgba(
+    rgba: np.ndarray,
+    axis: int = 0,
+    radius_frac: float = 0.06,
+    steps: int = 15,
+) -> np.ndarray:
+    """Periodic wrap-around motion blur for cylindrical tyre tread strips (no dark corners or UV seams)."""
+    arr = np.asarray(rgba, dtype=np.uint8)
+    h, w = arr.shape[:2]
+    if min(h, w) < 16 or steps <= 1:
+        return arr.copy()
+    dim = h if axis == 0 else w
+    max_px = max(1, int(round(dim * float(radius_frac))))
+    base_f = arr.astype(np.float32)
+    shifts = np.linspace(-max_px, max_px, steps)
+    acc = np.zeros(arr.shape, dtype=np.float32)
+    for sh in shifts:
+        s0 = int(math.floor(float(sh)))
+        frac = float(sh) - s0
+        r0 = np.roll(base_f, s0, axis=axis)
+        if abs(frac) > 1e-4:
+            r1 = np.roll(base_f, s0 + 1, axis=axis)
+            acc += r0 * (1.0 - frac) + r1 * frac
+        else:
+            acc += r0
+    return np.clip(acc / len(shifts) + 0.5, 0, 255).astype(np.uint8)
 
 
 def ac_maps_to_ams2(
@@ -574,6 +601,7 @@ def ac_maps_to_ams2(
     detail_name: str = "",
     diff_name: str = "",
     force_glow_rgb: tuple | None = None,
+    ac_shader: str = "",
 ):
     """Convert AC Kunos texture bytes + shader properties -> AMS 2 DDS dict.
 
@@ -614,10 +642,13 @@ def ac_maps_to_ams2(
     use_detail = p1("useDetail", 0.0) > 0.5
     detail_mult = p1("detailUVMultiplier", 1.0)
     ks_emissive = p3("ksEmissive", (0.0, 0.0, 0.0))
+    has_uvmult = ("uvmult" in (ac_shader or "").lower()) or ("diffuseMult" in props) or ("normalMult" in props)
+    diff_uv_mult = float(np.clip(1.0 + max(0.0, p1("diffuseMult", 0.0)), 1.0, 400.0)) if has_uvmult else 1.0
+    norm_uv_mult = float(np.clip(1.0 + max(0.0, p1("normalMult", 0.0)), 1.0, 400.0)) if has_uvmult else 1.0
 
     is_paint = (ams_shader == "bodywork2")
     is_plastic = (ams_shader == "bodywork_plastic")
-    is_carbon = ams_shader in ("bodywork_carbon", "bodywork_carbon_cpit")
+    is_carbon = ams_shader in ("bodywork_carbon", "bodywork_carbon_cpit", "dash_carbon")
     is_glass = ams_shader in ("glass", "glass_windscreen")
     is_alcantara = (ams_shader == "vehicles_basic_alcantara")
     is_int_plastic = (ams_shader == "vehicles_basic_plastic")
@@ -647,10 +678,24 @@ def ac_maps_to_ams2(
 
     has_detail_mask = (diff_rgba is not None and float(diff_rgba[..., 3].min()) < 250.0)
     is_ao_only_diff = False
-    if diff_rgba is not None and float(diff_rgba[..., 3].mean()) < 35.0:
+    if diff_rgba is not None:
         d_rgb = diff_rgba[..., :3].astype(np.int16)
         chroma = float(np.maximum(np.abs(d_rgb[..., 0] - d_rgb[..., 1]), np.abs(d_rgb[..., 1] - d_rgb[..., 2])).mean())
-        is_ao_only_diff = (chroma < 16.0)
+        a_mean = float(diff_rgba[..., 3].mean())
+        d_std = float(diff_rgba[..., :3].std())
+        if chroma < 16.0:
+            if a_mean < 35.0:
+                is_ao_only_diff = True
+            elif (
+                not any(k in det_name_l for k in ("scratch", "dirt", "dust"))
+                and (
+                    is_carbon
+                    or is_alcantara
+                    or ams_shader in ("leather_interior", "dash_plastic", "vehicles_basic_plastic", "openwheel_cockpit")
+                )
+                and ((a_mean < 220.0 and d_std < 48.0) or (max(diff_rgba.shape[:2]) <= 64 and d_std < 8.0))
+            ):
+                is_ao_only_diff = True
 
     _pattern_tokens = (
         "carbon", "alcnt", "alcantara", "leather", "pleather", "suede", "plastic",
@@ -704,10 +749,24 @@ def ac_maps_to_ams2(
     )
 
     uv_scale = 1.0
+    norm_extra_tile = 1.0
     raw_diff_rgba = diff_rgba
     ao_rgb = None
     out_mixed_vinyls = None
     will_bake_detail = (not use_hw_detail) and (det_rgba is not None) and (not det_is_white) and has_detail_mask
+
+    if (
+        not use_hw_detail
+        and has_uvmult
+        and ams_shader not in ("bodywork2", "glass", "glass_windscreen", "dashboard_glass", "mirror", "hud_solid", "display_lcd", "leds_emissive", "lightglow_billboard")
+    ):
+        if diff_uv_mult > 1.05:
+            uv_scale = diff_uv_mult
+            if norm_uv_mult > diff_uv_mult * 1.4:
+                norm_extra_tile = min(norm_uv_mult / diff_uv_mult, 8.0)
+        elif norm_uv_mult > 1.05:
+            # Preserve 1x diffuse decals/logos (e.g. steering wheel leather grip with center emblem) while tiling normal micro-grain
+            norm_extra_tile = min(norm_uv_mult, 12.0)
 
     # Compute AC ksDiffuse/ksAmbient albedo gain for non-paint, non-plastic, non-glass, non-light opaque materials
     eff_diff = 0.7 * ks_diff + 0.3 * ks_amb
@@ -747,16 +806,26 @@ def ac_maps_to_ams2(
             work[..., :3] = np.clip(work[..., :3].astype(np.float32) * a_mod + 0.5, 0, 255).astype(np.uint8)
         work[..., 3] = 255
         src_luma = float(work[..., :3].mean())
+        src_std = float(work[..., :3].std())
         if is_interior_fabric and src_luma < 44.0:
             # Lift ultra-dark interior leather/alcantara/plastic (e.g. leather2.dds m=15.6, plastic_dark m=39)
             # to realistic shadowed charcoal while keeping fine grain contrast intact
             target_luma = 42.0 if "leather" in det_name_l or "dash" in mat_name_l else 46.0
             delta = target_luma - src_luma
             work[..., :3] = np.clip(work[..., :3].astype(np.float32) + delta + 0.5, 16, 255).astype(np.uint8)
+        elif is_carbon and src_std >= 4.0:
+            if src_luma < 48.0:
+                delta = min(18.0, 50.0 - src_luma)
+                work[..., :3] = np.clip(work[..., :3].astype(np.float32) + delta + 0.5, 14, 255).astype(np.uint8)
         else:
             gain = max(albedo_gain, 0.78) if src_luma < 60.0 else albedo_gain
             if gain < 0.99:
                 work[..., :3] = np.clip(work[..., :3].astype(np.float32) * gain + 0.5, 0, 255).astype(np.uint8)
+        if uv_scale > 1.05 and max(work.shape[:2]) <= 128:
+            th_u = max(256, work.shape[0] * max(1, 256 // max(work.shape[:2])))
+            tw_u = max(256, work.shape[1] * max(1, 256 // max(work.shape[:2])))
+            from PIL import Image as _PilImg
+            work = np.array(_PilImg.fromarray(work, "RGBA").resize((tw_u, th_u), _PilImg.NEAREST), dtype=np.uint8)
         out_diff = dds_encode(work, has_alpha=False, compressed=compressed, max_dim=min(max_dim, 1024) if max_dim else 1024)
         diff_rgba = work
     elif is_brushed_metal:
@@ -769,7 +838,12 @@ def ac_maps_to_ams2(
             if d_mean > 140.0:
                 albedo_gain = min(albedo_gain, 92.0 / d_mean)
 
-        need_albedo_scale = (albedo_gain < 0.96)
+        src_luma_d = float(diff_rgba[..., :3].mean()) if diff_rgba is not None else 255.0
+        src_std_d = float(diff_rgba[..., :3].std()) if diff_rgba is not None else 0.0
+        is_carbon_weave = is_carbon and diff_rgba is not None and src_std_d >= 4.0
+        need_carbon_lift = is_carbon_weave and src_luma_d < 48.0
+        need_tiny_tile_upscale = (uv_scale > 1.05) and diff_rgba is not None and max(diff_rgba.shape[:2]) <= 128
+        need_albedo_scale = (albedo_gain < 0.96) and not is_carbon_weave
         need_black_lift = (
             not is_light
             and ams_shader in (
@@ -778,14 +852,14 @@ def ac_maps_to_ams2(
                 "dash_plastic", "dash_carbon", "mechanical_metal", "openwheel_cockpit", "openwheel_cockpit_metal",
             )
             and diff_rgba is not None
-            and float(diff_rgba[..., :3].mean()) < 8.0
-            and float(diff_rgba[..., :3].std()) < 3.0
+            and src_luma_d < 8.0
+            and src_std_d < 3.0
         )
         need_redlight_tint = bool(is_light and force_glow_rgb is not None)
         need_opaque_alpha_fix = (not keep_alpha) and (
             is_paint or (diff_rgba is not None and int(diff_rgba[..., 3].min()) < 255)
         )
-        need_shader_diff_fix = is_glass or is_plastic or need_black_lift or need_redlight_tint or need_opaque_alpha_fix
+        need_shader_diff_fix = is_glass or is_plastic or need_black_lift or need_carbon_lift or need_tiny_tile_upscale or need_redlight_tint or need_opaque_alpha_fix
 
         diff_passthrough = (
             diff_bytes is not None
@@ -830,6 +904,10 @@ def ac_maps_to_ams2(
                 work[..., 0] = np.maximum(work[..., 0], 22)
                 work[..., 1] = np.maximum(work[..., 1], 22)
                 work[..., 2] = np.maximum(work[..., 2], 24)
+            elif need_carbon_lift:
+                # Preserve dark carbon weave contrast cleanly without crushing under AMS 2 cockpit lighting
+                delta = min(18.0, 50.0 - float(work[..., :3].mean()))
+                work[..., :3] = np.clip(work[..., :3].astype(np.float32) + delta + 0.5, 14, 255).astype(np.uint8)
             elif is_plastic:
                 # Lift pure pitch-black exterior plastic (e.g. BLACK.dds / dark PLASTIC.dds) to DXT1-safe charcoal (~24)
                 if float(work[..., :3].mean()) < 26.0:
@@ -864,6 +942,11 @@ def ac_maps_to_ams2(
                 work[..., :3] = np.clip(work[..., :3].astype(np.float32) * gain + 0.5, 0, 255).astype(np.uint8)
             if not keep_alpha:
                 work[..., 3] = 255
+            if uv_scale > 1.05 and max(work.shape[:2]) <= 128:
+                th_u = max(256, work.shape[0] * max(1, 256 // max(work.shape[:2])))
+                tw_u = max(256, work.shape[1] * max(1, 256 // max(work.shape[:2])))
+                from PIL import Image as _PilImg
+                work = np.array(_PilImg.fromarray(work, "RGBA").resize((tw_u, th_u), _PilImg.NEAREST), dtype=np.uint8)
             out_diff = dds_encode(work, has_alpha=keep_alpha, compressed=compressed, max_dim=max_dim)
             diff_rgba = work
 
@@ -928,15 +1011,29 @@ def ac_maps_to_ams2(
         spec_u8[..., 3] = int(round(g_val * 255))
         out_spec = dds_encode(spec_u8, has_alpha=True, compressed=compressed)
 
-    # --- 3. Normal (prefer txNormalDetail when using hardware-tiled detail!) ---
+    # --- 3. Normal (prefer txNormalDetail when using hardware-tiled detail or flat base normal) ---
     src_norm = detail_norm_bytes if (use_hw_detail and detail_norm_bytes) else norm_bytes
+    if (
+        src_norm is not detail_norm_bytes
+        and will_bake_detail
+        and detail_norm_bytes
+        and is_repeating_pattern
+    ):
+        base_n = decode_image_bytes(norm_bytes) if norm_bytes else None
+        if base_n is None or float(base_n[..., :2].std()) < 3.0:
+            src_norm = detail_norm_bytes
+            norm_extra_tile = max(norm_extra_tile, min(max(detail_mult, 1.0), 12.0))
     out_norm = None
     has_norm = False
     if src_norm:
         n_rgba = decode_image_bytes(src_norm)
         needs_z_fix = (n_rgba is not None and float(n_rgba[..., 2].mean()) < 25.0)
+        needs_norm_tile = (n_rgba is not None and norm_extra_tile > 1.05)
+        needs_norm_upscale = (n_rgba is not None and uv_scale > 1.05 and max(n_rgba.shape[:2]) <= 128)
         if (
             not needs_z_fix
+            and not needs_norm_tile
+            and not needs_norm_upscale
             and is_ams2_dds(src_norm, require_mips=True)
             and (not max_dim or max(dds_info(src_norm)["width"], dds_info(src_norm)["height"]) <= max_dim)
         ):
@@ -949,6 +1046,17 @@ def ac_maps_to_ams2(
                 nz = np.sqrt(np.clip(1.0 - nx * nx - ny * ny, 0.0, 1.0))
                 n_rgba = n_rgba.copy()
                 n_rgba[..., 2] = np.clip((nz * 0.5 + 0.5) * 255.0 + 0.5, 128, 255).astype(np.uint8)
+                n_rgba[..., 3] = 255
+            if needs_norm_tile:
+                nt_dim = min(max_dim or 1024, max(512, n_rgba.shape[1], n_rgba.shape[0]))
+                n_rgba = _tile_detail(n_rgba, nt_dim, nt_dim, norm_extra_tile)
+                n_rgba[..., 2] = np.maximum(n_rgba[..., 2], 128)
+                n_rgba[..., 3] = 255
+            elif needs_norm_upscale:
+                th_u = max(256, n_rgba.shape[0] * max(1, 256 // max(n_rgba.shape[:2])))
+                tw_u = max(256, n_rgba.shape[1] * max(1, 256 // max(n_rgba.shape[:2])))
+                from PIL import Image as _PilImg
+                n_rgba = np.array(_PilImg.fromarray(n_rgba, "RGBA").resize((tw_u, th_u), _PilImg.NEAREST), dtype=np.uint8)
                 n_rgba[..., 3] = 255
             out_norm = dds_encode(n_rgba, has_alpha=False, compressed=compressed, max_dim=max_dim)
             has_norm = True
@@ -1143,6 +1251,7 @@ def ac_maps_to_ams2(
         "has_normal": has_norm,
         "uv_scale": uv_scale,
         "uv1_scale": uv1_scale,
+        "norm_tile_mult": round(float(norm_extra_tile), 2),
         "ao_rgb": ao_rgb,
         "params": {
             "fresnelFactor": fresnel_factor,

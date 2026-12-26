@@ -75,6 +75,7 @@ class ClassificationPlan:
     graphics_offset: tuple = (0.0, 0.0, 0.0)                  # AC car.ini GRAPHICS_OFFSET
     driver_pos_ams2: tuple | None = None                      # driver3d.ini / STEER_HR derived driver root in AMS 2 space
     driver_knh_ams2: dict = field(default_factory=dict)       # driver_base_pos.knh bones in AMS 2 space (head, hips, hand_l/r, ...)
+    steer_grips_ams2: dict | None = None                      # 3D steering wheel L/R grip bounds in AMS 2 space
     display_z_nudges: dict = field(default_factory=dict)      # node_idx -> extra +normal offset (m) to prevent Z-fighting
     warnings: list = field(default_factory=list)
 
@@ -808,7 +809,7 @@ def classify_kn5(
             _, wquat = G.ac_matrix_to_ams2_pose(d.world_matrix, graphics_offset=gfx_off)
             wheel_quats_ams2[corner] = wquat
 
-    steer_dummy = kn5.find_dummy("STEER_HR", "STEER_LR")
+    steer_dummy = kn5.find_dummy("STEER_HR", "STEER_LR", "STEERING_WHEEL", "STEERINGWHEEL", "STEER_WHEEL")
     steer_pivot_ac = steer_dummy.world_matrix.copy() if steer_dummy is not None else None
     has_cpit_hr = any(
         "COCKPIT_HR" in [a.name.upper() for a in kn5.ancestors(n)]
@@ -1089,6 +1090,107 @@ def classify_kn5(
         a_item.role = new_role
         by_role.setdefault(new_role, []).append(a_item)
 
+    # 2a-bis. Promote backing LCD meshes when digital_instruments.ini items are parented to empty dummy nodes
+    # (e.g. McLaren MP4/10 `DISPLAY_GEAR`..`DISPLAY_FUEL` floating ~0.5 mm in front of `body_brazil_ncl1_1.002` / `MP46DASH`).
+    promoted_lcd_nodes = set()
+    raw_dig_items = (ac_data or {}).get("digital", {}).get("items") or []
+    if raw_dig_items:
+        dummy_by_low = {}
+        for nd_d in kn5.nodes:
+            if nd_d.node_class == 1 or nd_d.num_tris == 0:
+                dummy_by_low.setdefault(nd_d.name.lower(), nd_d)
+        dummy_item_pts = []
+        for it in raw_dig_items:
+            pname = (it.get("parent") or "").strip().lower()
+            p_dum = dummy_by_low.get(pname)
+            if p_dum is None:
+                continue
+            dx, dy, dz = it.get("position") or (0.0, 0.0, 0.0)
+            W_d = np.asarray(p_dum.world_matrix, dtype=np.float64)
+            pt_w = (np.array([dx, dy, dz, 1.0], dtype=np.float64) @ W_d)[:3]
+            dummy_item_pts.append(pt_w)
+
+        if dummy_item_pts:
+            exist_lcd_boxes = []
+            for r_chk in ("DISPLAY_CPIT", "STEERINGWHEEL_CPIT"):
+                for a_chk in by_role.get(r_chk, []):
+                    if classify_display_node(kn5, a_chk.node_idx, ac_data=ac_data) == "LCD" or ov_hud.get(a_chk.node_name.lower(), "") == "MOTEC":
+                        wp_c = kn5.world_positions(kn5.nodes[a_chk.node_idx]).astype(np.float64)
+                        wn_c = kn5.world_normals(kn5.nodes[a_chk.node_idx]).astype(np.float64)
+                        if len(wp_c):
+                            en_c = wn_c.mean(axis=0)
+                            nl_c = float(np.linalg.norm(en_c))
+                            en_c = en_c / nl_c if nl_c > 1e-6 else np.array([0.0, 0.0, -1.0])
+                            exist_lcd_boxes.append((wp_c.mean(axis=0), en_c, wp_c.min(axis=0), wp_c.max(axis=0)))
+
+            def _is_backed_by(pt, boxes, max_depth=0.030, margin=0.015):
+                for cen, en_v, b_lo, b_hi in boxes:
+                    if abs(float((pt - cen) @ en_v)) <= max_depth and np.all(pt >= (b_lo - margin)) and np.all(pt <= (b_hi + margin)):
+                        return True
+                return False
+
+            uncovered_pts = [pt for pt in dummy_item_pts if not _is_backed_by(pt, exist_lcd_boxes)]
+            if uncovered_pts:
+                best_cand = None
+                best_score = None
+                for a_c in list(assignments):
+                    if a_c.role in ("SKIP", "WINDOWS_LODA", "WINDOWS_CPIT", "LIGHTS"):
+                        continue
+                    if a_c.role.startswith(("WHEEL_", "TYRE_", "DISC_", "CALIPER_", "NEEDLE_")):
+                        continue
+                    if ov_hud.get(a_c.node_name.lower(), "") == "STATIC":
+                        continue
+                    if not (1 <= a_c.tris <= 128):
+                        continue
+                    dk_c = classify_display_node(kn5, a_c.node_idx, ac_data=ac_data)
+                    if dk_c in ("RPM_LED", "WARN_LED", "LCD"):
+                        continue
+                    if not (0 <= a_c.mat_id < len(kn5.materials)):
+                        continue
+                    mat_c = kn5.materials[a_c.mat_id]
+                    if mat_c.name.upper() in _INVISIBLE_ANCHOR_MATS or _is_glass(a_c.node_name, mat_c):
+                        continue
+                    nd_c = kn5.nodes[a_c.node_idx]
+                    wp_c = kn5.world_positions(nd_c).astype(np.float64)
+                    wn_c = kn5.world_normals(nd_c).astype(np.float64)
+                    if len(wp_c) < 3:
+                        continue
+                    lo_c, hi_c = wp_c.min(axis=0), wp_c.max(axis=0)
+                    ext_s = sorted(float(v) for v in (hi_c - lo_c))
+                    if not (0.030 <= ext_s[2] <= 0.55 and ext_s[0] <= 0.085):
+                        continue
+                    en_c = wn_c.mean(axis=0)
+                    nl_c = float(np.linalg.norm(en_c))
+                    if nl_c < 1e-6:
+                        continue
+                    en_c /= nl_c
+                    if abs(float(en_c[2])) <= 0.35:
+                        continue
+                    cen_c = wp_c.mean(axis=0)
+                    depths = []
+                    for pt in uncovered_pts:
+                        d_p = abs(float((pt - cen_c) @ en_c))
+                        if d_p <= 0.020 and np.all(pt >= (lo_c - 0.015)) and np.all(pt <= (hi_c + 0.015)):
+                            depths.append(d_p)
+                    if not depths:
+                        continue
+                    tx_c = (mat_c.tex("txDiffuse") or "").lower()
+                    hint_s = f"{a_c.mat_name.lower()} {tx_c} {a_c.node_name.lower()}"
+                    has_hint = 1 if any(k in hint_s for k in ("dash", "disp", "lcd", "motec", "screen", "tela", "gauge", "panel", "mfd", "cluster", "tag")) else 0
+                    area_c = max(ext_s[1] * ext_s[2], 1e-6)
+                    score = (len(depths), has_hint, -round(float(np.mean(depths)), 4), -round(area_c, 6))
+                    if best_score is None or score > best_score:
+                        best_score = score
+                        best_cand = a_c
+                if best_cand is not None:
+                    promoted_lcd_nodes.add(best_cand.node_idx)
+                    if best_cand.role != "STEERINGWHEEL_CPIT":
+                        _reassign_role(best_cand, "DISPLAY_CPIT")
+                    best_cand.ams2_shader = "display_lcd"
+                    v_map = mat_role_votes.setdefault(best_cand.mat_id, {})
+                    v_map["display_lcd"] = v_map.get("display_lcd", 0) + best_cand.tris
+                    display_z_nudges[best_cand.node_idx] = max(display_z_nudges.get(best_cand.node_idx, 0.0), 0.0004)
+
     for grp_roles in (("STEERINGWHEEL_CPIT",), ("DISPLAY_CPIT", "INTERIOR_CPIT")):
         cands = [
             a for r in grp_roles for a in list(by_role.get(r, []))
@@ -1195,10 +1297,12 @@ def classify_kn5(
         a for a in by_role.get("DISPLAY_CPIT", [])
         if classify_display_node(kn5, a.node_idx, ac_data=ac_data) == "LCD"
         or ov_hud.get(a.node_name.lower(), "") == "MOTEC"
+        or a.node_idx in promoted_lcd_nodes
     ] + [
         a for a in by_role.get("STEERINGWHEEL_CPIT", [])
         if classify_display_node(kn5, a.node_idx, ac_data=ac_data) == "LCD"
         or ov_hud.get(a.node_name.lower(), "") == "MOTEC"
+        or a.node_idx in promoted_lcd_nodes
     ]
     if disp_cands:
         def _primary_score(a_item: MeshAssignment):
@@ -1206,7 +1310,7 @@ def classify_kn5(
             hov = ov_hud.get(nl, "")
             nd = kn5.nodes[a_item.node_idx]
             ancs_l = {x.name.lower() for x in kn5.ancestors(nd)[:3]}
-            is_forced = 1 if hov == "MOTEC" else 0
+            is_forced = 1 if (hov == "MOTEC" or a_item.node_idx in promoted_lcd_nodes) else 0
             is_dig_primary = 1 if (primary_disp_parent and (nl == primary_disp_parent or primary_disp_parent in ancs_l)) else 0
             is_steer = 1 if a_item.role == "STEERINGWHEEL_CPIT" else 0
             is_dig_par = 1 if (nl in dig_parents or bool(ancs_l & dig_parents)) else 0
@@ -1223,6 +1327,7 @@ def classify_kn5(
                 idx_d == 0
                 or zone not in seen_zones
                 or hov == "MOTEC"
+                or a_d.node_idx in promoted_lcd_nodes
                 or a_d.node_name.lower() in dig_parents
                 or bool(ancs_d & dig_parents)
             ):
@@ -1230,6 +1335,35 @@ def classify_kn5(
                 seen_zones.add(zone)
             else:
                 secondary_display_nodes.add(a_d.node_idx)
+
+    # Coplanar LED-over-LCD Z-fighting guard: keep physical shift/warn LEDs >= 1.2 mm in front of backing LCDs
+    if primary_display_nodes:
+        led_pool = by_role.get("DISPLAY_CPIT", []) + by_role.get("STEERINGWHEEL_CPIT", [])
+        lcd_boxes_p = []
+        for l_idx in sorted(primary_display_nodes):
+            a_lcd_p = next((x for x in led_pool if x.node_idx == l_idx), None)
+            if a_lcd_p is not None:
+                lo_l, hi_l = _aabb_world(a_lcd_p)
+                lcd_boxes_p.append((l_idx, lo_l, hi_l, 0.5 * float(lo_l[2] + hi_l[2]), float(display_z_nudges.get(l_idx, 0.0))))
+        for a_led in led_pool:
+            if a_led.node_idx in primary_display_nodes:
+                continue
+            if classify_display_node(kn5, a_led.node_idx, ac_data=ac_data) not in ("RPM_LED", "WARN_LED"):
+                continue
+            lo_e, hi_e = _aabb_world(a_led)
+            cz_e = 0.5 * float(lo_e[2] + hi_e[2])
+            for _lidx, lo_l, hi_l, cz_l, lcd_nudge in lcd_boxes_p:
+                if (
+                    hi_e[0] >= lo_l[0] - 0.005 and lo_e[0] <= hi_l[0] + 0.005
+                    and hi_e[1] >= lo_l[1] - 0.005 and lo_e[1] <= hi_l[1] + 0.005
+                    and abs(cz_e - cz_l) <= 0.004
+                ):
+                    orig_front_gap = cz_l - cz_e
+                    req_nudge = max(0.0, 0.0012 - (orig_front_gap - lcd_nudge))
+                    if req_nudge > 0.0:
+                        display_z_nudges[a_led.node_idx] = max(
+                            display_z_nudges.get(a_led.node_idx, 0.0), round(req_nudge, 5),
+                        )
 
     seen_hud_idx = set()
     for a in assignments:
@@ -1419,6 +1553,41 @@ def classify_kn5(
     if driver_pos_ams2 is None and base_drv_ams2 is not None:
         driver_pos_ams2 = tuple(round(float(v), 4) for v in base_drv_ams2)
 
+    # Extract 3D steering wheel L/R grip positions in AMS 2 space (world_positions already includes ground_y_offset)
+    steer_grips_ams2 = None
+    sw_grip_items = by_role.get("STEERINGWHEEL_CPIT") or by_role.get("STEERINGWHEEL_LODA") or []
+    if sw_grip_items:
+        sw_pts = []
+        for a in sw_grip_items:
+            wp = kn5.world_positions(kn5.nodes[a.node_idx])
+            if len(wp):
+                sw_pts.append(G.ac_to_ams2_transform(wp, graphics_offset=gfx_off))
+        if sw_pts:
+            all_sw = np.concatenate(sw_pts, axis=0)
+            x_min, x_max = float(all_sw[:, 0].min()), float(all_sw[:, 0].max())
+            x_mid = 0.5 * (x_min + x_max)
+            half_w = 0.5 * (x_max - x_min)
+            if half_w >= 0.08:
+                l_pts = all_sw[all_sw[:, 0] >= x_mid + 0.72 * half_w]
+                r_pts = all_sw[all_sw[:, 0] <= x_mid - 0.72 * half_w]
+                if len(l_pts) and len(r_pts):
+                    gl = (
+                        round(x_mid + 0.96 * half_w, 4),
+                        round(float(np.median(l_pts[:, 1])), 4),
+                        round(float(np.median(l_pts[:, 2])), 4),
+                    )
+                    gr = (
+                        round(x_mid - 0.96 * half_w, 4),
+                        round(float(np.median(r_pts[:, 1])), 4),
+                        round(float(np.median(r_pts[:, 2])), 4),
+                    )
+                    steer_grips_ams2 = {
+                        "left": gl,
+                        "right": gr,
+                        "mid": tuple(round(0.5 * (gl[i] + gr[i]), 4) for i in range(3)),
+                        "width": round(float(x_max - x_min), 4),
+                    }
+
     # Dimensions (wheelbase, tracks, overall W x H x L)
     lo, hi = kn5.global_aabb()
     dims = {
@@ -1467,6 +1636,7 @@ def classify_kn5(
         graphics_offset=gfx_off,
         driver_pos_ams2=driver_pos_ams2,
         driver_knh_ams2=driver_knh_ams2,
+        steer_grips_ams2=steer_grips_ams2,
         display_z_nudges=display_z_nudges,
         warnings=warnings,
     )

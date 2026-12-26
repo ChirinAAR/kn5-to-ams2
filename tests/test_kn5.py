@@ -2649,6 +2649,589 @@ class TestDriverBabAndCameraAlignment(unittest.TestCase):
         self.assertNotIn("Formula_Reiza_HD", kn5_crd)
         self.assertNotIn("Formula_Reiza_LD", kn5_crd)
 
+    def test_caliper_meb_has_full_texcoord_streams(self):
+        from ams2kit.kn5 import kn5_geometry as G
+        from ams2kit.mesh import meb_read, meb_write
+
+        arrs = {
+            "pos": np.array([[0.0, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.2, 0.0]], dtype=np.float32),
+            "nrm": np.array([[0.0, 0.0, 1.0]] * 3, dtype=np.float32),
+            "uv_meb": np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float32),
+            "tris": np.array([[0, 1, 2]], dtype=np.int64),
+            "tri_mat": np.array([0], dtype=np.int64),
+            "mats": [r"vehicles\test\caliper.mtx"],
+        }
+        m = G.build_meb_from_arrays(arrs, "test_caliper_lf_loda.meb", "TEST_CALIPER_LF_LODA", role_kind="caliper", encrypt_pos=False)
+        smap = {(s.semantic, s.index): s.fmt for s in m.streams}
+        self.assertEqual(smap.get((3, 0)), 1)
+        self.assertEqual(smap.get((3, 2)), 1)
+        self.assertEqual(smap.get((3, 3)), 0)
+        self.assertEqual(smap.get((3, 4)), 1)
+        raw = meb_write.serialize(m, "test_caliper_lf_loda.meb")
+        parsed = meb_read.parse(raw, "test_caliper_lf_loda.meb")
+        probs, _ = meb_read.check(parsed)
+        self.assertEqual(probs, [])
+
+    def test_steering_wheel_flat_shared_matrix_no_hierarchy(self):
+        from ams2kit.kn5 import kn5_vhf
+
+        parts_cpit = [
+            {"name": "F309_STEERINGWHEEL1_CPIT", "filename": r"vehicles\c\c_sw1_cpit.meb", "sphere": (0.0, 0.0, 0.0, 0.2)},
+            {"name": "F309_STEERINGWHEEL2_CPIT", "filename": r"vehicles\c\c_sw2_cpit.meb", "sphere": (0.0, 0.0, 0.0, 0.2)},
+        ]
+        cp_xml = kn5_vhf.build_cockpit_vhf("F309_Test", [{
+            "name": "F309_STEERINGWHEEL_CPIT",
+            "filename": parts_cpit[0]["filename"],
+            "sphere": (0.0, 0.0, 0.0, 0.2),
+            "offset": (0.0, 0.5, -0.5),
+            "quat": (0.0, 0.0, 0.0, 1.0),
+            "userflags": 2147483696,
+            "flat_shared_matrix": True,
+            "parts": parts_cpit,
+        }])
+        root_cp = ET.fromstring(cp_xml).find("NODE")
+        self.assertEqual(root_cp.attrib["matrices"], "2")
+        self.assertEqual(root_cp.attrib["subobjects"], "2")
+        objs = root_cp.findall("NODE")
+        self.assertEqual([n.attrib["type"] for n in objs], ["OBJECT", "OBJECT"])
+        self.assertEqual([n.attrib["Name"] for n in objs], ["F309_STEERINGWHEEL_CPIT", "F309_STEERINGWHEEL_P2_CPIT"])
+        self.assertEqual([n.attrib["MatrixNumber"] for n in objs], ["1", "1"])
+
+        parts_ext = [
+            {"name": "F309_STEERINGWHEEL1_LODA", "filename": r"vehicles\c\c_sw1_loda.meb", "sphere": (0.0, 0.0, 0.0, 0.2)},
+            {"name": "F309_STEERINGWHEEL2_LODA", "filename": r"vehicles\c\c_sw2_loda.meb", "sphere": (0.0, 0.0, 0.0, 0.2)},
+        ]
+        ext_xml = kn5_vhf.build_exterior_vhf("F309_Test", [{
+            "name": "F309_STEERINGWHEEL_LOD0",
+            "offset": (0.0, 0.5, -0.5),
+            "quat": (0.0, 0.0, 0.0, 1.0),
+            "userflags": 32,
+            "flat_shared_matrix": True,
+            "lods": [{
+                "name": "F309_STEERINGWHEEL_LODA",
+                "filename": parts_ext[0]["filename"],
+                "sphere": (0.0, 0.0, 0.0, 0.2),
+                "parts": parts_ext,
+            }],
+        }])
+        root_ex = ET.fromstring(ext_xml).find("NODE")
+        self.assertEqual(root_ex.attrib["matrices"], "2")
+        self.assertEqual(root_ex.attrib["subobjects"], "2")
+        lods = root_ex.findall("NODE")
+        self.assertEqual([n.attrib["type"] for n in lods], ["LOD", "LOD"])
+        self.assertEqual([n.attrib["Name"] for n in lods], ["F309_STEERINGWHEEL_LOD0", "F309_STEERINGWHEEL_P2_LOD0"])
+        self.assertEqual([n.attrib["MatrixNumber"] for n in lods], ["1", "1"])
+        for lod_el in lods:
+            self.assertEqual([c.attrib["type"] for c in lod_el.findall("NODE")], ["OBJECT"])
+
+    def test_knh_validation_rejects_corrupt_hands_uses_steer_grips(self):
+        from types import SimpleNamespace
+        from ams2kit.kn5 import driver_bab
+
+        # Use realistic human arm proportions (L1=0.26, L2=0.24 -> 0.50m reach)
+        buf = bytearray(b"BAB0_HEADER_" + b"\x00" * 16)
+        for _clip_i, hips_y in enumerate((0.296, 0.310, 0.339)):
+            for bname, tx, ty, tz in (
+                ("translation_main", 0.0, 0.0, 0.0),
+                ("body_L_hand_ikgoal", 0.14, 0.52, -0.45),
+                ("body_R_hand_ikgoal", -0.14, 0.52, -0.45),
+                ("seatbelts_root", 0.0, 0.0, 0.0),
+                ("hans_root", 0.0, 0.0, 0.0),
+                ("seatbelts_rshoulder_01", -0.1, 0.5, -0.2),
+                ("seatbelts_lshoulder_01", 0.1, 0.5, -0.2),
+                ("seatbelts_rwaist_01", -0.1, 0.3, -0.4),
+                ("seatbelts_lwaist_01", 0.1, 0.3, -0.4),
+                ("body_hips", 0.0, hips_y, 0.0),
+                ("body_spine_1", 0.0, 0.08, 0.0),
+                ("body_spine_2", 0.0, 0.07, 0.0),
+                ("body_spine_3", 0.0, 0.06, 0.0),
+                ("body_spine_4", 0.0, 0.05, 0.0),
+                ("body_spine_5", 0.0, 0.05, 0.0),
+                ("body_neck_1", 0.0, 0.04, 0.0),
+                ("body_neck_2", 0.0, 0.03, 0.0),
+                ("body_head", 0.0, -0.06, 0.0),
+                ("body_L_shoulder", 0.12, -0.02, -0.02),
+                ("body_L_arm", 0.04, -0.02, -0.04),
+                ("body_L_forearm", -0.01, -0.05, -0.265),
+                ("body_L_hand", -0.01, 0.02, -0.245),
+                ("body_R_shoulder", -0.12, -0.02, -0.02),
+                ("body_R_arm", -0.04, -0.02, -0.04),
+                ("body_R_forearm", 0.01, -0.05, -0.265),
+                ("body_R_hand", 0.01, 0.02, -0.245),
+            ):
+                tok = bname.encode("ascii")
+                buf.extend(struct.pack("<I", len(tok)) + tok)
+                while len(buf) % 4 != 0:
+                    buf.append(0)
+                buf.extend(struct.pack("<4f3f3f2I", 1.0, 0.0, 0.0, 0.0, tx, ty, tz, 0.0, 1.0, 1.0, 0x3F800000, 0))
+        bab = bytes(buf)
+        plan = SimpleNamespace(
+            drive_side="CENTER",
+            eye_ams2=(-0.008, 0.691, -0.045),
+            steer_pivot_ac=None,
+            graphics_offset=(0.0, 0.0, 0.0),
+            driver_pos_ams2=None,
+            steer_grips_ams2={
+                "left": (0.114, 0.501, -0.580),
+                "right": (-0.114, 0.501, -0.580),
+                "mid": (0.0, 0.501, -0.580),
+                "width": 0.228,
+            },
+            # Corrupt KNH: head 26 cm ahead of eye_ams2 and hands 20 cm ahead of steering wheel grips
+            driver_knh_ams2={
+                "head": (-0.002, 0.608, -0.309),
+                "hand_l": (0.126, 0.450, -0.780),
+                "hand_r": (-0.137, 0.424, -0.789),
+                "hands_mid": (-0.005, 0.437, -0.785),
+            },
+        )
+        delta, diag = driver_bab.compute_driver_delta_from_bab(plan, bab)
+        self.assertFalse(diag["knh_head_valid"])
+        self.assertFalse(diag["knh_hands_valid"])
+        self.assertIsNotNone(diag["target_hand_l"])
+        self.assertAlmostEqual(diag["target_hand_l"][2], -0.500, delta=0.002)
+
+        patched = driver_bab.reposition_and_retarget_driver_bab(
+            bab, delta, hand_err_l=diag["hand_err_l"], hand_err_r=diag["hand_err_r"],
+        )
+        fk_after = driver_bab.measure_driver_bab_fk(patched)
+        for ax in range(3):
+            self.assertAlmostEqual(fk_after["hand_l_1pv"][ax], diag["target_hand_l"][ax], delta=0.003)
+            self.assertAlmostEqual(fk_after["hand_r_1pv"][ax], diag["target_hand_r"][ax], delta=0.003)
+
+    def test_retarget_driver_arms_bab_analytical_ik(self):
+        import math
+        from ams2kit.kn5 import driver_bab
+
+        buf = bytearray(b"BAB0_HEADER_" + b"\x00" * 16)
+
+        def _append_static(name: str, tx: float, ty: float, tz: float, q=(1.0, 0.0, 0.0, 0.0)):
+            tok = name.encode("ascii")
+            buf.extend(struct.pack("<I", len(tok)) + tok)
+            while len(buf) % 4 != 0:
+                buf.append(0)
+            buf.extend(struct.pack("<4f3f3f2I", q[0], q[1], q[2], q[3], tx, ty, tz, 0.0, 1.0, 1.0, 0x3F800000, 0))
+
+        def _append_anim(name: str, chan: int, frames: list[tuple[float, ...]]):
+            tok = name.encode("ascii")
+            buf.extend(struct.pack("<5II", 1, chan, len(frames), 0, 0, len(tok)) + tok)
+            while len(buf) % 4 != 0:
+                buf.append(0)
+            buf.extend(struct.pack("<f", 1.0 / 30.0))
+            fmt = "<3f" if chan == 0 else "<4f"
+            for row in frames:
+                buf.extend(struct.pack(fmt, *row))
+
+        # Build synthetic 1-clip .bab with realistic arm geometry & 11 steering frames
+        _append_static("body_hips", 0.0, 0.30, 0.0)
+        _append_static("body_spine_1", 0.0, 0.15, 0.0)
+        _append_static("body_head", 0.0, 0.25, 0.0)
+        _append_static("body_L_shoulder", 0.10, 0.0, -0.02)
+        _append_static("body_L_arm", 0.08, 0.0, -0.02)
+        _append_static("body_L_forearm", 0.0, -0.10, -0.24)
+        _append_static("body_L_hand", 0.0, 0.08, -0.22)
+        _append_static("body_R_shoulder", -0.10, 0.0, -0.02)
+        _append_static("body_R_arm", -0.08, 0.0, -0.02)
+        _append_static("body_R_forearm", 0.0, -0.10, -0.24)
+        _append_static("body_R_hand", 0.0, 0.08, -0.22)
+        _append_static("translation_main", 0.0, 0.0, 0.0)
+        # Matching static IK goal = (+-0.18, 0.43, -0.50)
+        _append_static("body_L_hand_ikgoal", 0.18, 0.43, -0.50)
+        _append_static("body_R_hand_ikgoal", -0.18, 0.43, -0.50)
+
+        n_fr = 11
+        l_arm_q = [(math.cos(0.05 * math.sin(i * 0.5)), 0.0, math.sin(0.05 * math.sin(i * 0.5)), 0.0) for i in range(n_fr)]
+        r_arm_q = [(math.cos(0.05 * math.cos(i * 0.5)), 0.0, math.sin(0.05 * math.cos(i * 0.5)), 0.0) for i in range(n_fr)]
+        id_q = [(1.0, 0.0, 0.0, 0.0)] * n_fr
+
+        # Compute exact original IK goal trajectory from FK
+        def _fk_fr(side: str, f: int):
+            q = (1.0, 0.0, 0.0, 0.0)
+            px = py = pz = 0.0
+            sx = 1.0 if side == "L" else -1.0
+            arm_q = l_arm_q[f] if side == "L" else r_arm_q[f]
+            for bn, pos_v, q_v in (
+                ("body_hips", (0.0, 0.30, 0.0), (1, 0, 0, 0)),
+                ("body_spine_1", (0.0, 0.15, 0.0), (1, 0, 0, 0)),
+                (f"body_{side}_shoulder", (0.10 * sx, 0.0, -0.02), (1, 0, 0, 0)),
+                (f"body_{side}_arm", (0.08 * sx, 0.0, -0.02), arm_q),
+                (f"body_{side}_forearm", (0.0, -0.10, -0.24), (1, 0, 0, 0)),
+                (f"body_{side}_hand", (0.0, 0.08, -0.22), (1, 0, 0, 0)),
+            ):
+                rx, ry, rz = driver_bab._qrot(q, pos_v)
+                px += rx; py += ry; pz += rz
+                q = driver_bab._qmul(q, q_v)
+            return (px, py, pz)
+
+        _append_anim("body_L_arm", 1, l_arm_q)
+        _append_anim("body_L_forearm", 1, id_q)
+        _append_anim("body_L_hand", 1, id_q)
+        _append_anim("body_L_hand_ikgoal", 0, [_fk_fr("L", f) for f in range(n_fr)])
+        _append_anim("body_R_arm", 1, r_arm_q)
+        _append_anim("body_R_forearm", 1, id_q)
+        _append_anim("body_R_hand", 1, id_q)
+        _append_anim("body_R_hand_ikgoal", 0, [_fk_fr("R", f) for f in range(n_fr)])
+
+        raw_bab = bytes(buf)
+        before_fk = driver_bab.measure_driver_bab_fk(raw_bab)
+        err_l = (0.03, 0.04, 0.05)
+        err_r = (-0.03, 0.04, 0.05)
+        out_bab, st = driver_bab.retarget_driver_arms_bab(raw_bab, err_l, err_r, return_stats=True)
+        self.assertEqual(st["static_sides"], 2)
+        self.assertEqual(st["anim_frames"], 22)
+        self.assertLess(st["max_residual"], 0.002)
+
+        after_fk = driver_bab.measure_driver_bab_fk(out_bab)
+        for ax in range(3):
+            self.assertAlmostEqual(after_fk["hand_l_1pv"][ax], before_fk["hand_l_1pv"][ax] + err_l[ax], delta=0.002)
+            self.assertAlmostEqual(after_fk["hand_r_1pv"][ax], before_fk["hand_r_1pv"][ax] + err_r[ax], delta=0.002)
+        self.assertAlmostEqual(after_fk["arm_l1"], before_fk["arm_l1"], places=4)
+        self.assertAlmostEqual(after_fk["arm_l2"], before_fk["arm_l2"], places=4)
+
+        # Verify every animated frame matches target & maintains unit quaternions and hemisphere continuity
+        arm_l_tr = list(driver_bab._iter_bone_anim_tracks(out_bab, "body_L_arm"))[0]
+        fore_l_tr = list(driver_bab._iter_bone_anim_tracks(out_bab, "body_L_forearm"))[0]
+        hand_l_tr = list(driver_bab._iter_bone_anim_tracks(out_bab, "body_L_hand"))[0]
+        ik_l_tr = list(driver_bab._iter_bone_anim_tracks(out_bab, "body_L_hand_ikgoal"))[0]
+        prev_qa = None
+        for f in range(n_fr):
+            qa = struct.unpack_from("<4f", out_bab, arm_l_tr[3] + f * 16)
+            qf = struct.unpack_from("<4f", out_bab, fore_l_tr[3] + f * 16)
+            qh = struct.unpack_from("<4f", out_bab, hand_l_tr[3] + f * 16)
+            ik_p = struct.unpack_from("<3f", out_bab, ik_l_tr[3] + f * 12)
+            for qx in (qa, qf, qh):
+                self.assertAlmostEqual(math.sqrt(sum(v * v for v in qx)), 1.0, delta=1e-4)
+            if prev_qa is not None:
+                self.assertGreaterEqual(sum(qa[k] * prev_qa[k] for k in range(4)), 0.0)
+            prev_qa = qa
+            # Evaluate animated FK
+            q = (1.0, 0.0, 0.0, 0.0)
+            px = py = pz = 0.0
+            for pos_v, q_v in (
+                ((0.0, 0.30, 0.0), (1, 0, 0, 0)),
+                ((0.0, 0.15, 0.0), (1, 0, 0, 0)),
+                ((0.10, 0.0, -0.02), (1, 0, 0, 0)),
+                ((0.08, 0.0, -0.02), qa),
+                ((0.0, -0.10, -0.24), qf),
+                ((0.0, 0.08, -0.22), qh),
+            ):
+                rx, ry, rz = driver_bab._qrot(q, pos_v)
+                px += rx; py += ry; pz += rz
+                q = driver_bab._qmul(q, q_v)
+            orig_p = _fk_fr("L", f)
+            for ax in range(3):
+                self.assertAlmostEqual([px, py, pz][ax], orig_p[ax] + err_l[ax], delta=0.002)
+                self.assertAlmostEqual(ik_p[ax], [px, py, pz][ax], delta=0.002)
+
+    def test_tyre_blur_preserves_ac_txblur_and_linear_wrap_tread(self):
+        from ams2kit.kn5 import kn5_materials
+
+        # 1. linear_wrap_blur_rgba on a 128x64 striped tread texture preserves wrap-around brightness (zero dark corners)
+        strip = np.full((128, 64, 4), [90, 90, 90, 255], dtype=np.uint8)
+        strip[::16, :, :3] = 200
+        lin = textures.linear_wrap_blur_rgba(strip, axis=0, radius_frac=0.06, steps=15)
+        self.assertEqual(lin.shape, (128, 64, 4))
+        self.assertGreaterEqual(int(lin[..., :3].min()), 88)
+        self.assertLessEqual(int(lin[..., :3].max()), 200)
+
+        # 2. radial_blur_rgba on RGBA input with semi-transparent interior does not pull dark corner pixels
+        rgba_in = np.full((64, 64, 4), [140, 140, 140, 180], dtype=np.uint8)
+        rad = textures.radial_blur_rgba(rgba_in, steps=8, angle_deg=36.0)
+        self.assertGreaterEqual(int(rad[0, 0, 0]), 135)
+        self.assertGreaterEqual(int(rad[0, 63, 0]), 135)
+
+        # 3. AC ksTyres supplying uncompressed mips=1 txBlur must be re-encoded without radial corner slicing
+        t_diff = np.full((64, 128, 4), [120, 120, 120, 255], dtype=np.uint8)
+        t_blur = np.full((64, 128, 4), [135, 135, 135, 255], dtype=np.uint8)
+        buf_d = io.BytesIO(); Image.fromarray(t_diff, "RGBA").save(buf_d, format="PNG")
+        buf_b = io.BytesIO(); Image.fromarray(t_blur, "RGBA").save(buf_b, format="PNG")
+
+        k_mat = kn5_read.Kn5Material(
+            index=0, name="MICHELIN_TREAD", shader="ksTyres",
+            blend_mode=0, alpha_tested=0, depth_mode=0, props={},
+            tex_maps=[("txDiffuse", 0, "tread.png"), ("txBlur", 1, "tread_blur.png")],
+        )
+        m_wh = np.eye(4, dtype=np.float64)
+        m_wh[3, :3] = [0.7, 0.3, 1.4]
+        nd_wh = kn5_read.Kn5Node(
+            index=0, parent=None, depth=0, node_class=1, name="WHEEL_LF", active=True,
+            children=[1], local_matrix=m_wh, world_matrix=m_wh.copy(),
+        )
+        pos = np.array([[0, -0.3, 0], [0.2, -0.3, 0], [0, 0.3, 0]], dtype=np.float32)
+        nrm = np.array([[0, 1, 0]] * 3, dtype=np.float32)
+        uv = np.array([[0.5, 0.0], [1.0, 0.0], [0.5, -3.0]], dtype=np.float32)
+        nd = kn5_read.Kn5Node(
+            index=1, parent=0, depth=1, node_class=2, name="TYRE_LF", active=True,
+            mat_id=0, local_matrix=np.eye(4, dtype=np.float64), world_matrix=m_wh.copy(),
+            pos=pos, nrm=nrm, uv=uv, tan=nrm.copy(),
+            indices=np.array([0, 1, 2], dtype=np.uint16),
+        )
+        tex_map = {
+            "tread.png": kn5_read.Kn5Texture("tread.png", 1, buf_d.getvalue()),
+            "tread_blur.png": kn5_read.Kn5Texture("tread_blur.png", 1, buf_b.getvalue()),
+        }
+        kn5 = kn5_read.Kn5File(
+            path=Path("dummy.kn5"), version=6, unknown=None,
+            textures=list(tex_map.values()), textures_by_name=tex_map,
+            materials=[k_mat], nodes=[nd_wh, nd], remaining_bytes=0, trailer_head=b"",
+            encryption={"encrypted": False, "reasons": [], "winding_ratio": 0.0},
+        )
+        plan = kn5_classify.classify_kn5(kn5)
+        res = kn5_materials.convert_materials(kn5, plan, "test_tyre", bake_detail=True)
+        b_rel = next(p for p in res["dds_files"] if "blur_diff" in p)
+        b_dds = res["dds_files"][b_rel]
+        b_info = textures.dds_info(b_dds)
+        self.assertEqual((b_info["width"], b_info["height"]), (128, 64))
+        self.assertGreater(b_info["mips"], 1)
+        b_dec = textures.decode_image_bytes(b_dds)
+        self.assertGreaterEqual(int(b_dec[..., :3].min()), 125)
+
+    def test_carbon_uvmult_and_multimap_ao_tiling(self):
+        # 1. ksPerPixelNM_UVMult with 64x64 woven carbon + diffuseMult=200 + normalMult=200
+        yy, xx = np.mgrid[0:64, 0:64]
+        weave = np.where(((xx // 2 + yy // 2) % 2) == 0, 26, 56).astype(np.uint8)
+        cf_rgba = np.stack([weave, weave, weave, np.full_like(weave, 255)], axis=-1)
+        cf_norm = np.full((64, 64, 4), [140, 140, 245, 255], dtype=np.uint8)
+        b_cf = io.BytesIO(); Image.fromarray(cf_rgba, "RGBA").save(b_cf, format="PNG")
+        b_cn = io.BytesIO(); Image.fromarray(cf_norm, "RGBA").save(b_cn, format="PNG")
+        prop = lambda v: (float(v), (0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0))
+
+        conv_uv = textures.ac_maps_to_ams2(
+            diff_bytes=b_cf.getvalue(),
+            norm_bytes=b_cn.getvalue(),
+            props={"diffuseMult": prop(200.0), "normalMult": prop(200.0), "ksDiffuse": prop(0.2)},
+            ams_shader="bodywork_carbon_cpit",
+            mat_name="CARBON_COCKPIT",
+            ac_shader="ksPerPixelNM_UVMult",
+        )
+        self.assertAlmostEqual(conv_uv["uv_scale"], 201.0, places=2)
+        d_info = textures.dds_info(conv_uv["diff"])
+        self.assertEqual((d_info["width"], d_info["height"]), (256, 256))
+        d_dec = textures.decode_image_bytes(conv_uv["diff"])
+        self.assertGreaterEqual(float(d_dec[..., :3].mean()), 46.0)
+        self.assertGreaterEqual(float(d_dec[..., :3].std()), 12.0)
+
+        # 2. diffuseMult=0 + normalMult=2 keeps 1x diffuse logos and tiles normal 3x
+        conv_sw = textures.ac_maps_to_ams2(
+            diff_bytes=b_cf.getvalue(),
+            norm_bytes=b_cn.getvalue(),
+            props={"diffuseMult": prop(0.0), "normalMult": prop(2.0)},
+            ams_shader="leather_interior",
+            mat_name="MCLWHEEL",
+            ac_shader="ksPerPixelNM_UVMult",
+        )
+        self.assertAlmostEqual(conv_sw["uv_scale"], 1.0, places=2)
+        self.assertAlmostEqual(conv_sw["norm_tile_mult"], 3.0, places=2)
+        n_info = textures.dds_info(conv_sw["norm"])
+        self.assertGreaterEqual(n_info["width"], 256)
+
+        # 3. ksPerPixelMultiMap with grayscale AO diff having alpha_mean=192 activates hardware tiling
+        ao_hi = np.full((64, 64, 4), [90, 90, 90, 192], dtype=np.uint8)
+        b_ao = io.BytesIO(); Image.fromarray(ao_hi, "RGBA").save(b_ao, format="PNG")
+        conv_mm = textures.ac_maps_to_ams2(
+            diff_bytes=b_ao.getvalue(),
+            detail_bytes=b_cf.getvalue(),
+            detail_norm_bytes=b_cn.getvalue(),
+            props={"useDetail": prop(1.0), "detailUVMultiplier": prop(40.0)},
+            ams_shader="bodywork_carbon_cpit",
+            mat_name="INT_Cockpit",
+            detail_name="MAT_Carbon.dds",
+            ac_shader="ksPerPixelMultiMap",
+        )
+        self.assertAlmostEqual(conv_mm["uv_scale"], 40.0, places=2)
+        self.assertIsNotNone(conv_mm["ao_rgb"])
+
+    def test_dummy_parent_lcd_promotion_and_led_z_nudge(self):
+        # Synthetic KN5 mimicking MP4/10: generic named backing mesh (`body_dash.002`, `MP46DASH`),
+        # empty dummy `DISPLAY_GEAR` 0.6 mm in front, and `TAG_0` RPM LED overlapping coplanarly.
+        bg_arr = np.full((128, 256, 4), [82, 92, 78, 255], dtype=np.uint8)
+        b_bg = io.BytesIO(); Image.fromarray(bg_arr, "RGBA").save(b_bg, format="PNG")
+        b_led = io.BytesIO(); Image.fromarray(np.full((16, 16, 4), [0, 220, 40, 255], dtype=np.uint8), "RGBA").save(b_led, format="PNG")
+
+        m_dash = kn5_read.Kn5Material(0, "MP46DASH", "ksPerPixel", 1, 0, 0, {}, [("txDiffuse", 0, "mp46dash.png")])
+        m_led = kn5_read.Kn5Material(1, "LED165", "ksPerPixel", 1, 0, 0, {}, [("txDiffuse", 0, "led.png")])
+
+        # Dummy node at (0.0, 0.55, 0.9259)
+        m_dum = np.eye(4, dtype=np.float64)
+        m_dum[3, :3] = [0.0, 0.55, 0.9259]
+        nd_dum = kn5_read.Kn5Node(0, None, 0, 1, "DISPLAY_GEAR", True, local_matrix=m_dum, world_matrix=m_dum.copy())
+
+        # Backing mesh at z=0.9265, width 0.24 m, height 0.12 m, nz=-1 (facing driver)
+        p_dash = np.array([
+            [-0.12, 0.50, 0.9265], [0.12, 0.50, 0.9265], [0.12, 0.62, 0.9265], [-0.12, 0.62, 0.9265],
+        ], dtype=np.float32)
+        n_dash = np.array([[0.0, 0.0, -1.0]] * 4, dtype=np.float32)
+        uv_dash = np.array([[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        nd_dash = kn5_read.Kn5Node(
+            1, None, 0, 2, "body_dash.002", True, mat_id=0,
+            pos=p_dash, nrm=n_dash, uv=uv_dash, tan=np.tile([1.0, 0.0, 0.0], (4, 1)).astype(np.float32),
+            indices=np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16),
+        )
+
+        # Coplanar LED `TAG_0` at z=0.9263 (only 0.2 mm in front of dash)
+        p_led = np.array([
+            [-0.08, 0.56, 0.9263], [-0.07, 0.56, 0.9263], [-0.07, 0.57, 0.9263], [-0.08, 0.57, 0.9263],
+        ], dtype=np.float32)
+        nd_led = kn5_read.Kn5Node(
+            2, None, 0, 2, "TAG_0", True, mat_id=1,
+            pos=p_led, nrm=n_dash.copy(), uv=uv_dash.copy(), tan=np.tile([1.0, 0.0, 0.0], (4, 1)).astype(np.float32),
+            indices=np.array([0, 1, 2, 0, 2, 3], dtype=np.uint16),
+        )
+
+        tex_map = {
+            "mp46dash.png": kn5_read.Kn5Texture("mp46dash.png", 1, b_bg.getvalue()),
+            "led.png": kn5_read.Kn5Texture("led.png", 1, b_led.getvalue()),
+        }
+        kn5 = kn5_read.Kn5File(
+            path=Path("dummy_dash.kn5"), version=6, unknown=None,
+            textures=list(tex_map.values()), textures_by_name=tex_map,
+            materials=[m_dash, m_led], nodes=[nd_dum, nd_dash, nd_led],
+            remaining_bytes=0, trailer_head=b"",
+            encryption={"encrypted": False, "reasons": [], "winding_ratio": 0.0},
+        )
+        ac_d = {
+            "digital": {
+                "items": [{
+                    "section": "ITEM_0", "parent": "DISPLAY_GEAR", "type": "GEAR",
+                    "position": (0.0, 0.0, 0.0), "size": 0.025, "width": 0.0, "height": 0.0,
+                    "color": (0, 0, 0), "align": "CENTER", "tyre_number": None,
+                    "text": "", "font": "digital_big", "rpm_min": 0.0, "rpm_max": 0.0,
+                }],
+                "rpm_series": [{"rpm_start": 8000.0, "rpm_end": 15000.0, "names": ["TAG_0"], "color": (0, 230, 40)}],
+                "rpm_leds": [], "warn_leds": [], "rpm_graph_parents": [], "display_parents": ["DISPLAY_GEAR"],
+                "primary_display_parent": None, "kers_leds": [], "warn_led_kinds": {}, "rpm_max": 15500.0,
+            },
+            "specs": {"rev_limit": 15500.0},
+        }
+        plan = kn5_classify.classify_kn5(kn5, ac_data=ac_d)
+        self.assertIn(1, plan.primary_display_nodes)
+        self.assertEqual(plan.assignments[0].role, "DISPLAY_CPIT")
+        self.assertGreater(plan.display_z_nudges.get(2, 0.0), plan.display_z_nudges.get(1, 0.0))
+
+        hud = kn5_hud.build_custom_ac_hud(kn5, plan, "display_test_mp410", ac_data=ac_d, car_key="test_mp410")
+        self.assertIsNotNone(hud)
+        self.assertGreaterEqual(hud["panel_count"], 1)
+        ws = kn5_hud.parse_bgui_widgets(hud["bgui_bytes"])
+        gear_w = [w for w in ws if w["name"] == "Gear"]
+        self.assertEqual(len(gear_w), 1)
+        self.assertEqual(gear_w[0]["argb"], (255, 10, 12, 10))
+
+        dm = kn5_geometry.resolve_display_mappings(
+            kn5, plan.by_role["DISPLAY_CPIT"], hud, {"lcd_mtx": "lcd.mtx", "lcd_light_mtx": "led.mtx"}, ac_data=ac_d,
+        )
+        self.assertEqual([a.node_name for a in dm["lcd_items"]], ["body_dash.002"])
+        self.assertEqual([a.node_name for a in dm["led_items"]], ["TAG_0"])
+
+    def test_custom_livery_slots_order_count_duplicates_and_internal_kn5(self):
+        from ams2kit.kn5 import kn5_materials
+
+        def _png_bytes(rgb):
+            b = io.BytesIO()
+            Image.fromarray(np.full((32, 32, 4), list(rgb) + [255], dtype=np.uint8), "RGBA").save(b, format="PNG")
+            return b.getvalue()
+
+        # Synthetic KN5: BODY_PAINT (body.png = blue) + RIM_MAT (rim.png = silver)
+        m_body = kn5_read.Kn5Material(0, "BODY_PAINT", "ksPerPixel", 0, 0, 0, {}, [("txDiffuse", 0, "body.png")])
+        m_rim = kn5_read.Kn5Material(1, "RIM_MAT", "ksPerPixel", 0, 0, 0, {}, [("txDiffuse", 0, "rim.png")])
+        pos = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32)
+        nrm = np.array([[0, 1, 0]] * 3, dtype=np.float32)
+        uv = np.array([[0, 0], [1, 0], [0, -1]], dtype=np.float32)
+        nd_b = kn5_read.Kn5Node(0, None, 0, 2, "BODY_00", True, mat_id=0, pos=pos, nrm=nrm, uv=uv, tan=nrm, indices=np.array([0, 1, 2], dtype=np.uint16))
+        nd_r = kn5_read.Kn5Node(1, None, 0, 2, "RIM_00", True, mat_id=1, pos=pos, nrm=nrm, uv=uv, tan=nrm, indices=np.array([0, 1, 2], dtype=np.uint16))
+        tex_map = {
+            "body.png": kn5_read.Kn5Texture("body.png", 1, _png_bytes((20, 40, 220))),
+            "rim.png": kn5_read.Kn5Texture("rim.png", 1, _png_bytes((200, 200, 205))),
+        }
+        kn5 = kn5_read.Kn5File(
+            path=Path("dummy_liv.kn5"), version=6, unknown=None,
+            textures=list(tex_map.values()), textures_by_name=tex_map,
+            materials=[m_body, m_rim], nodes=[nd_b, nd_r],
+            remaining_bytes=0, trailer_head=b"",
+            encryption={"encrypted": False, "reasons": [], "winding_ratio": 0.0},
+        )
+        plan = kn5_classify.classify_kn5(kn5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            skins_root = Path(tmp) / "skins"
+            s_red = skins_root / "01_red"
+            s_green = skins_root / "02_green"
+            s_yellow = skins_root / "03_yellow"
+            for d in (s_red, s_green, s_yellow):
+                d.mkdir(parents=True)
+            (s_red / "body.png").write_bytes(_png_bytes((220, 25, 25)))
+            (s_red / "rim.png").write_bytes(_png_bytes((210, 175, 45)))
+            (s_red / "preview.png").write_bytes(_png_bytes((220, 25, 25)))
+            (s_green / "body.png").write_bytes(_png_bytes((25, 200, 45)))
+            (s_yellow / "body.png").write_bytes(_png_bytes((235, 220, 25)))
+
+            all_skins_raw = ac_data.list_ac_skins(tmp, [t.name for t in kn5.textures])
+            # Custom 4 slots: [green, red, "", green] -> preserves exact order & duplicates
+            resolved = mod_swap._resolve_skin_slots([str(s_green), str(s_red), "", str(s_green)], all_skins_raw)
+            self.assertEqual(len(resolved), 4)
+            self.assertEqual([Path(r["path"]).name if r["path"] else "" for r in resolved], ["02_green", "01_red", "", "02_green"])
+
+            res = kn5_materials.convert_materials(
+                kn5, plan, "test_slots", skin_dir=resolved[0]["path"],
+                all_skins=resolved, preserve_skin_order=True, compressed_dds=False,
+            )
+            livs = res["liveries"]
+            self.assertEqual(len(livs), 4)
+            self.assertEqual([l["id"] for l in livs], [51, 52, 53, 54])
+            self.assertEqual([l["name"] for l in livs], ["02_green", "01_red", "Default #03", "02_green (2)"])
+
+            # Check each slot resolves both body and rim independently without leaking Slot #1 textures
+            def _slot_rgb(liv, tex_token):
+                rep_rel = next(dst for src, dst in liv["replaces"] if tex_token in src.lower())
+                arr = textures.decode_image_bytes(res["dds_files"][rep_rel])
+                return tuple(int(round(v)) for v in arr[..., :3].mean(axis=(0, 1)))
+
+            # Slot 51 (green): green body, embedded silver rim
+            self.assertGreater(_slot_rgb(livs[0], "body")[1], 180)
+            self.assertLess(_slot_rgb(livs[0], "body")[0], 40)
+            self.assertGreater(_slot_rgb(livs[0], "rim")[2], 190)
+
+            # Slot 52 (red): red body, gold rim
+            self.assertGreater(_slot_rgb(livs[1], "body")[0], 200)
+            self.assertLess(_slot_rgb(livs[1], "rim")[2], 60)
+
+            # Slot 53 (internal KN5): embedded blue body, embedded silver rim
+            self.assertGreater(_slot_rgb(livs[2], "body")[2], 200)
+            self.assertLess(_slot_rgb(livs[2], "body")[0], 35)
+            self.assertGreater(_slot_rgb(livs[2], "rim")[2], 190)
+
+            # Slot 54 (duplicate green): reuses exact Slot 51 DDS paths (zero duplicate DDS bloat)
+            self.assertEqual(livs[3]["replaces"], livs[0]["replaces"])
+
+            # Verify .rcf & XML validity
+            rcf = kn5_vhf.build_rcf("test_slots", "Test Slots", res["paint_mats"], liveries=livs)
+            self.assertIn('<INPUT NAME="LIVERY" OPTIONS="4" />', rcf)
+            root = ET.fromstring(rcf)
+            conds = root.findall("CONDITION")
+            self.assertEqual([int(c.attrib["LIVERY"]) for c in conds], [51, 52, 53, 54])
+
+            # Backwards-compatibility: preserve_skin_order=False moves skin_dir first as #51 & imports all 3 skins
+            res_all = kn5_materials.convert_materials(
+                kn5, plan, "test_all", skin_dir=str(s_yellow),
+                all_skins=all_skins_raw, preserve_skin_order=False, compressed_dds=False,
+            )
+            self.assertEqual(len(res_all["liveries"]), 3)
+            self.assertEqual(res_all["liveries"][0]["folder_name"], "03_yellow")
+
+    def test_skin_preview_endpoint_security(self):
+        from ams2kit.ui import server as ui_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_prev = Path(tmp) / "skins" / "01_red" / "preview.jpg"
+            bad_name = Path(tmp) / "skins" / "01_red" / "secret.jpg"
+            bad_parent = Path(tmp) / "data" / "01_red" / "preview.jpg"
+            for p in (ok_prev, bad_name, bad_parent):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"img")
+            self.assertTrue(ui_server._allowed_skin_preview(ok_prev))
+            self.assertFalse(ui_server._allowed_skin_preview(bad_name))
+            self.assertFalse(ui_server._allowed_skin_preview(bad_parent))
+            self.assertFalse(ui_server._allowed_skin_preview(Path(tmp) / "skins" / "missing" / "preview.jpg"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

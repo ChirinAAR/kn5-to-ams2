@@ -38,6 +38,9 @@ const modActionMsg = ref("");
 const kn5Path = ref("");
 const acDir = ref("");
 const skinChoice = ref("");
+const liveryMode = ref("all"); // "all" | "custom"
+const liveryCount = ref(1);
+const liverySlots = ref([""]);
 const kn5Report = ref(null);
 const kn5Loading = ref(false);
 const kn5Error = ref("");
@@ -451,8 +454,15 @@ async function inspectKn5() {
         hudOverrides[c.node_name] = c.override || "";
       }
     }
-    const bestSkin = (res.skins || []).find(s => s.overrides?.length);
+    const skins = res.skins || [];
+    const bestSkin = skins.find(s => s.overrides?.length) || skins[0] || null;
     skinChoice.value = bestSkin ? bestSkin.path : "";
+    liveryMode.value = "all";
+    const initCnt = skins.length ? Math.min(skins.length, 6) : 1;
+    liveryCount.value = initCnt;
+    liverySlots.value = skins.length
+      ? Array.from({ length: initCnt }, (_, i) => skins[i % skins.length].path)
+      : [""];
   } catch (e) {
     kn5Report.value = null;
     kn5Error.value = e.message;
@@ -466,10 +476,80 @@ function clearKn5() {
   kn5Report.value = null;
   kn5Error.value = "";
   skinChoice.value = "";
+  liveryMode.value = "all";
+  liveryCount.value = 1;
+  liverySlots.value = [""];
   cloneName.value = "";
   cloneDisplay.value = "";
   swapResult.value = null;
 }
+
+function skinByPath(path) {
+  if (!path) return null;
+  return (kn5Report.value?.skins || []).find(s => s.path === path) || null;
+}
+
+function skinPreviewUrl(path) {
+  const s = skinByPath(path);
+  return s?.preview ? `/api/kn5/skin-preview?path=${encodeURIComponent(s.preview)}` : "";
+}
+
+function syncLiverySlotsToCount(newCount) {
+  const n = Math.max(1, Math.min(64, Number(newCount) || 1));
+  if (liveryCount.value !== n) liveryCount.value = n;
+  const cur = [...liverySlots.value];
+  const skins = kn5Report.value?.skins || [];
+  if (cur.length < n) {
+    const used = new Set(cur.filter(Boolean));
+    while (cur.length < n) {
+      const unused = skins.find(s => !used.has(s.path));
+      let nextPath = "";
+      if (unused) {
+        nextPath = unused.path;
+        used.add(nextPath);
+      } else if (skins.length) {
+        nextPath = skins[cur.length % skins.length].path;
+      }
+      cur.push(nextPath);
+    }
+  } else if (cur.length > n) {
+    cur.length = n;
+  }
+  liverySlots.value = cur;
+}
+
+function fillSlotsSequentially(countOverride = null) {
+  const skins = kn5Report.value?.skins || [];
+  if (countOverride !== null) {
+    liveryCount.value = Math.max(1, Math.min(64, Number(countOverride) || 1));
+  }
+  const n = Math.max(1, Math.min(64, Number(liveryCount.value) || 1));
+  liverySlots.value = Array.from({ length: n }, (_, i) => (skins.length ? skins[i % skins.length].path : ""));
+}
+
+function moveSlot(idx, delta) {
+  const target = idx + delta;
+  if (target < 0 || target >= liverySlots.value.length) return;
+  const arr = [...liverySlots.value];
+  [arr[idx], arr[target]] = [arr[target], arr[idx]];
+  liverySlots.value = arr;
+}
+
+function removeSlot(idx) {
+  if (liverySlots.value.length <= 1) return;
+  const arr = [...liverySlots.value];
+  arr.splice(idx, 1);
+  liverySlots.value = arr;
+  liveryCount.value = arr.length;
+}
+
+function addSlot() {
+  syncLiverySlotsToCount(liveryCount.value + 1);
+}
+
+watch(liveryCount, (val) => {
+  if (val !== liverySlots.value.length) syncLiverySlotsToCount(val);
+});
 
 // ---- Step 3 handlers ----
 async function pickOutFolder() {
@@ -547,8 +627,9 @@ function runSwap() {
       clone_class: effectiveMode.value === "clone" ? cloneClass.value.trim() : "",
       kn5: kn5Path.value.trim(),
       ac_dir: acDir.value.trim() || null,
-      skin_dir: skinChoice.value || null,
-      import_all_skins: importAllSkins.value,
+      skin_dir: liveryMode.value === "custom" ? (liverySlots.value[0] || null) : (skinChoice.value || null),
+      import_all_skins: liveryMode.value === "all" ? importAllSkins.value : false,
+      skin_slots: liveryMode.value === "custom" ? liverySlots.value.map(p => p || "") : null,
       out_dir: effectiveMode.value === "export" ? (effectiveOutDir.value || null) : null,
       overrides: collectOverrides(),
       hud_overrides: collectHudOverrides(),
@@ -960,20 +1041,101 @@ async function saveShaderEdits() {
           </div>
         </div>
 
-        <div v-if="kn5Report && !kn5Report.encrypted" style="min-width:280px; flex:1">
-          <label class="f">
-            Skin principal (#1) de Assetto Corsa ({{ kn5Report.skins?.length || 0 }} encontradas)
-            <select v-model="skinChoice" :disabled="job.running">
-              <option value="">(Usar solo texturas internas del .kn5)</option>
-              <option v-for="s in (kn5Report.skins || [])" :key="s.path" :value="s.path">
-                {{ s.label }}{{ s.overrides?.length ? ` (${s.overrides.join(", ")})` : " (sin texturas 3D)" }}
-              </option>
-            </select>
-          </label>
-          <label v-if="kn5Report.skins?.length" class="row" style="gap:6px; margin-top:6px; font-size:0.88em">
-            <input type="checkbox" v-model="importAllSkins" :disabled="job.running" />
-            Importar TODAS las skins/liveries ({{ kn5Report.skins.length }}) para elegir en AMS 2
-          </label>
+        <div v-if="kn5Report && !kn5Report.encrypted" class="livery-box">
+          <div class="row" style="justify-content:space-between; margin-bottom:8px">
+            <div>
+              <b>Liveries / Skins de Assetto Corsa</b>
+              <span style="margin-left:8px; font-size:0.86em; color:var(--muted)">
+                ({{ kn5Report.skins?.length || 0 }} encontradas en <code>skins/</code>)
+              </span>
+            </div>
+            <div class="row" style="gap:6px">
+              <button
+                class="small"
+                :class="liveryMode === 'all' ? '' : 'ghost'"
+                @click="liveryMode = 'all'"
+                :disabled="job.running"
+              >
+                Importar todas ({{ kn5Report.skins?.length || 1 }})
+              </button>
+              <button
+                class="small"
+                :class="liveryMode === 'custom' ? '' : 'ghost'"
+                @click="liveryMode = 'custom'"
+                :disabled="job.running"
+              >
+                Elegir cantidad y asignar slots ({{ liveryCount }})
+              </button>
+            </div>
+          </div>
+
+          <template v-if="liveryMode === 'all'">
+            <div class="row" style="gap:10px; align-items:center">
+              <img v-if="skinPreviewUrl(skinChoice)" :src="skinPreviewUrl(skinChoice)" class="livery-thumb" alt="preview" />
+              <div v-else class="livery-thumb-empty">KN5</div>
+              <label class="f" style="flex:1; min-width:240px">
+                Skin principal (Slot #1 · Livery 51)
+                <select v-model="skinChoice" :disabled="job.running">
+                  <option value="">(Usar solo texturas internas del .kn5)</option>
+                  <option v-for="s in (kn5Report.skins || [])" :key="s.path" :value="s.path">
+                    {{ s.label }}{{ s.overrides?.length ? ` (${s.overrides.join(", ")})` : " (sin texturas 3D)" }}
+                  </option>
+                </select>
+              </label>
+            </div>
+            <label v-if="kn5Report.skins?.length" class="row" style="gap:6px; margin-top:8px; font-size:0.88em">
+              <input type="checkbox" v-model="importAllSkins" :disabled="job.running" />
+              Importar TODAS las skins/liveries disponibles ({{ kn5Report.skins.length }}) en los slots #51–#{{ 50 + kn5Report.skins.length }}
+            </label>
+          </template>
+
+          <template v-else>
+            <div class="row" style="gap:10px; margin-bottom:10px; align-items:center">
+              <label class="row" style="gap:6px; font-size:0.9em">
+                <b>Cantidad de liveries:</b>
+                <button class="ghost small" @click="syncLiverySlotsToCount(liveryCount - 1)" :disabled="job.running || liveryCount <= 1">−</button>
+                <input
+                  type="number"
+                  min="1"
+                  max="64"
+                  v-model.number="liveryCount"
+                  style="width:74px; text-align:center; padding:4px 8px"
+                  :disabled="job.running"
+                />
+                <button class="ghost small" @click="addSlot" :disabled="job.running || liveryCount >= 64">+</button>
+              </label>
+              <button class="ghost small" @click="fillSlotsSequentially()" :disabled="job.running || !(kn5Report.skins?.length)">
+                Rellenar en orden
+              </button>
+              <button v-if="kn5Report.skins?.length" class="ghost small" @click="fillSlotsSequentially(kn5Report.skins.length)" :disabled="job.running">
+                Usar todas ({{ kn5Report.skins.length }})
+              </button>
+            </div>
+
+            <div class="livery-slots">
+              <div v-for="(slotPath, idx) in liverySlots" :key="idx" class="livery-slot-row">
+                <span class="badge" :class="{ ok: idx === 0 }" style="min-width:84px; text-align:center">
+                  Slot #{{ idx + 1 }}{{ idx === 0 ? " ★" : "" }}
+                </span>
+                <img v-if="skinPreviewUrl(slotPath)" :src="skinPreviewUrl(slotPath)" class="livery-thumb" alt="preview" />
+                <div v-else class="livery-thumb-empty">KN5</div>
+                <select v-model="liverySlots[idx]" :disabled="job.running" style="flex:1; min-width:200px">
+                  <option value="">(Texturas internas del .kn5)</option>
+                  <option v-for="s in (kn5Report.skins || [])" :key="s.path" :value="s.path">
+                    {{ s.label }}{{ s.overrides?.length ? ` (${s.overrides.join(", ")})` : " (sin texturas 3D)" }}
+                  </option>
+                </select>
+                <div class="row" style="gap:4px">
+                  <button class="ghost small" title="Subir slot" @click="moveSlot(idx, -1)" :disabled="job.running || idx === 0">↑</button>
+                  <button class="ghost small" title="Bajar slot" @click="moveSlot(idx, 1)" :disabled="job.running || idx === liverySlots.length - 1">↓</button>
+                  <button class="ghost small" title="Quitar slot" @click="removeSlot(idx)" :disabled="job.running || liverySlots.length <= 1">×</button>
+                </div>
+              </div>
+            </div>
+            <div class="help" style="margin:6px 0 0">
+              Elegí qué skin de AC va en cada slot de Automobilista 2 (Livery 51–{{ 50 + liverySlots.length }}). El <b>Slot #1 ★</b> define las texturas base del modelo.
+            </div>
+          </template>
         </div>
       </div>
 
